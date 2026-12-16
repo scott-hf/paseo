@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { homedir } from "node:os";
 import { afterEach, expect, test } from "vitest";
 import {
   PROVIDER_CAPABILITIES,
@@ -28,9 +29,9 @@ async function fakeRunner(): Promise<FakeRunner> {
 const CONFIG = { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: false } as const;
 const text = (t: string) => ({ type: "text" as const, text: t });
 
-async function harness(refs: Array<{ machine: string; url: string }>) {
+async function harness(refs: Array<{ machine: string; url: string }>, dirExists?: (p: string) => boolean) {
   const roster = new Roster({ explicit: refs.map((r) => `${r.machine}=${r.url}`).join(",") });
-  const provider = createHfSdkRunnerProvider({ roster, pollMs: 15 });
+  const provider = createHfSdkRunnerProvider({ roster, pollMs: 15, ...(dirExists ? { dirExists } : {}) });
   const connection = await provider.connect({ versions: [1], capabilities: PROVIDER_CAPABILITIES });
   connections.push(connection);
   const events: ProviderEvent[] = [];
@@ -91,6 +92,26 @@ test("lists live sessions merged across machines, finished ones after them, an u
   expect(reply.sessions[0]!.title).toContain("beta WI-2");
   expect(reply.sessions[0]!.persistence.data).toMatchObject({ machine: "beta", runnerUrl: b.url });
   expect(reply.sessions[2]!.description).toContain("ended");
+});
+
+test("a remote cwd missing on the daemon host is reported as the daemon home; remote machine and cwd stay visible", async () => {
+  const runner = await fakeRunner();
+  runner.add({ session_id: "lin-1", live: true, cwd: "/home/x/repo" });
+  runner.add({ session_id: "win-1", live: true, cwd: "/exists-here" });
+  const h = await harness([{ machine: "gn100", url: runner.url }], (p) => p === "/exists-here");
+  await h.send({ type: "sessions", requestId: "list-1" });
+  const reply = (await h.waitFor((e) => e.type === "sessions")) as Extract<ProviderEvent, { type: "sessions" }>;
+  const lin = reply.sessions.find((s) => (s.persistence.data as any).runnerSessionId === "lin-1")!;
+  const win = reply.sessions.find((s) => (s.persistence.data as any).runnerSessionId === "win-1")!;
+  expect(lin.cwd).toBe(homedir());
+  expect(lin.description).toContain("gn100:/home/x/repo");
+  expect(lin.persistence.data).toMatchObject({ remoteCwd: "/home/x/repo" });
+  expect(win.cwd).toBe("/exists-here");
+
+  await h.send(openInput("lin-1", runner, "gn100", "skip"));
+  const opened = (await h.waitFor((e) => e.type === "session.opened")) as Extract<ProviderEvent, { type: "session.opened" }>;
+  expect(opened.cwd).toBe(homedir());
+  expect(opened.description).toContain("gn100:/home/x/repo");
 });
 
 test("open replays the whole transcript as timeline items and follows new records", async () => {

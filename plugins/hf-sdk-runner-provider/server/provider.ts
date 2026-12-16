@@ -7,6 +7,8 @@ import {
   type ProviderRegistration,
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
 import { TranscriptMapper } from "./mapping.js";
 import {
   RunnerClient,
@@ -35,6 +37,32 @@ export interface ProviderDeps {
   pollMs?: number;
   /** Finished runs listed per machine next to every live one (opened read-only). */
   finishedPerMachine?: number;
+  /** Whether a directory exists on the daemon host (tests inject; default is a real stat). */
+  dirExists?: (path: string) => boolean;
+}
+
+function realDirExists(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Paseo core refuses a session whose cwd is not a directory on the daemon host. The run lives on another machine
+ * (often another OS), so its cwd is only usable when it also exists here; otherwise report the daemon's home. The
+ * remote cwd stays visible in the description and persistence data. Never throws. */
+function localCwd(remote: string | undefined, dirExists: (path: string) => boolean): string {
+  try {
+    if (remote && dirExists(remote)) return remote;
+  } catch {
+    // fall through
+  }
+  return homedir();
+}
+
+function remoteNote(ref: RunnerRef, row: SessionRow): string {
+  return row.cwd ? ` @ ${ref.machine}:${row.cwd}` : ` @ ${ref.machine}`;
 }
 
 interface Persisted {
@@ -127,6 +155,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const listeners = new Set<(event: ProviderEvent) => void>();
   const attached = new Map<string, Attached>();
   const pollMs = deps.pollMs ?? 1000;
+  const dirExists = deps.dirExists ?? realDirExists;
   let closed = false;
 
   const emit = (event: ProviderEvent) => {
@@ -176,14 +205,14 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       .map(({ ref, row }) => ({
         persistence: {
           version: 1,
-          data: { runnerSessionId: row.session_id, runnerUrl: ref.url, machine: ref.machine },
+          data: { runnerSessionId: row.session_id, runnerUrl: ref.url, machine: ref.machine, remoteCwd: row.cwd },
         },
-        cwd: row.cwd || "/",
+        cwd: localCwd(row.cwd, dirExists),
         title: title(ref, row),
-        description: isLive(row) ? "live" : `ended (${row.status ?? "done"})`,
+        description: (isLive(row) ? "live" : `ended (${row.status ?? "done"})`) + remoteNote(ref, row),
         ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
       }))
-      .filter((summary) => !query || `${summary.title} ${summary.cwd}`.toLowerCase().includes(query))
+      .filter((summary) => !query || `${summary.title} ${summary.description}`.toLowerCase().includes(query))
       .slice(0, input.limit ?? 50);
   }
 
@@ -351,8 +380,8 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       restoration: "core",
       persistence,
       title: title(client.ref, session),
-      description: st.live ? "live sdk run" : "ended sdk run (read-only)",
-      cwd: session.cwd || input.config.cwd,
+      description: (st.live ? "live sdk run" : "ended sdk run (read-only)") + remoteNote(client.ref, session),
+      cwd: localCwd(session.cwd || input.config.cwd, dirExists),
     });
     if (input.history === "skip") {
       st.since = (await client.transcript(st.runnerId, 0)).maxSeq; // follow only what comes next
