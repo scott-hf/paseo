@@ -97,12 +97,18 @@ function title(ref: RunnerRef, row: SessionRow): string {
   return `${ref.machine} ${label} [${String(row.session_id).slice(0, 8)}]`;
 }
 
-// The runner's `live` flag means "this host holds the task right now"; it is false while a hosted launch is
-// still starting. A run that has not started yet is not a finished one, so it is not opened read-only.
-const NOT_STARTED = new Set(["starting", "queued", "pending"]);
+// The runner's `live` flag (sdk_host `is_live`) is true only once the index row says "live", which the SDK's
+// SystemMessage(init) writes; `start()` writes "starting" and already holds the run in memory, so a just-started
+// run takes a steer but reads `live: false`. Such a run is not a finished one and is not opened read-only.
+// "starting" is the only pre-live status the runner writes. A row still "starting" long after its last write is a
+// launch whose runner died before init (the restart sweep resumes only "live" rows), so it counts only while young.
+export const STARTING_GRACE_MS = 10 * 60_000;
 
-function isLive(row: SessionRow | undefined): boolean {
-  return Boolean(row?.live) || NOT_STARTED.has(String(row?.status ?? ""));
+export function isLive(row: SessionRow | undefined, now: number = Date.now()): boolean {
+  if (row?.live) return true;
+  if (row?.status !== "starting") return false;
+  const at = Date.parse(String(row.updated_at ?? row.created_at ?? ""));
+  return !Number.isFinite(at) || now - at < STARTING_GRACE_MS;
 }
 
 export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistration {

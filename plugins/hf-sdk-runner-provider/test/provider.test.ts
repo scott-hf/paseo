@@ -8,7 +8,7 @@ import {
   type ProviderInput,
 } from "@getpaseo/plugin/server/provider";
 import contribute from "../index.server.js";
-import { createHfSdkRunnerProvider } from "../server/provider.js";
+import { STARTING_GRACE_MS, createHfSdkRunnerProvider, isLive } from "../server/provider.js";
 import { Roster, parseExplicitRunners } from "../server/runner.js";
 import { FakeRunner } from "./fake-runner.js";
 
@@ -267,6 +267,23 @@ test("a run that is still starting is not opened read-only", async () => {
   expect(opened.description).toBe("live sdk run");
   await delay(60);
   expect(h.events.some((e) => e.type === "session.notice")).toBe(false);
+});
+
+test("only a young 'starting' row counts as live: a launch whose runner died before init is ended", async () => {
+  const now = Date.parse("2026-12-16T00:30:00Z");
+  const young = new Date(now - 30_000).toISOString();
+  const stale = new Date(now - STARTING_GRACE_MS - 1).toISOString();
+  expect(isLive({ session_id: "s", live: false, status: "starting", updated_at: young }, now)).toBe(true);
+  expect(isLive({ session_id: "s", live: false, status: "starting", updated_at: stale }, now)).toBe(false);
+  expect(isLive({ session_id: "s", live: false, status: "queued" }, now)).toBe(false);
+  expect(isLive({ session_id: "s", live: true, status: "live", updated_at: stale }, now)).toBe(true);
+
+  const runner = await fakeRunner();
+  runner.add({ session_id: "dead-1", live: false, status: "starting", updated_at: "2026-01-01T00:00:00.000Z", cwd: "/repo" });
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("dead-1", runner));
+  const opened = (await h.waitFor((e) => e.type === "session.opened")) as any;
+  expect(opened.description).toBe("ended sdk run (read-only)");
 });
 
 test("the runner's echo of a steer sent from Paseo is not published a second time", async () => {
