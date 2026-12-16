@@ -11,6 +11,7 @@ export interface FakeSession {
   cwd?: string;
   work_id?: string;
   todo_id?: string;
+  model?: string | null;
   updated_at?: string;
   records: Array<{ seq: number; py_type: string; raw: Record<string, unknown>; ts?: string }>;
 }
@@ -118,6 +119,11 @@ export class FakeRunner {
       if (!String(body.text ?? "").trim()) return send(400, { ok: false, message: "text is required" });
       if (!session.live) return send(409, { ok: false, message: "session not live" });
       return send(200, { ok: true, injected: this.steerInjected });
+    }
+    if (method === "POST" && parts[2] === "model") {
+      if (!session.live) return send(409, { ok: false, message: `no live in-process session ${session.session_id}` });
+      session.model = body.model ?? null;
+      return send(200, { ok: true, model: session.model });
     }
     if (method === "POST" && parts[2] === "interrupt") {
       return session.live ? send(200, { ok: true }) : send(409, { ok: false, message: "session not live" });

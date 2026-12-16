@@ -2,7 +2,9 @@ import {
   negotiateProviderCapabilities,
   type ProviderConnection,
   type ProviderEvent,
+  type ProviderConfigState,
   type ProviderInput,
+  type ProviderModel,
   type ProviderPermissionRequest,
   type ProviderRegistration,
   type ProviderSessionSummary,
@@ -28,10 +30,43 @@ import {
 // front end of a run, never a second writer.
 
 export const PROVIDER_ID = "hf-sdk-runner";
-const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence", "permission"] as const;
+const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence", "permission", "session.configure"] as const;
 const LIVE_CHECK_EVERY = 5; // polls between `GET /sessions/{id}` liveness checks
 
+/** Id of the catalog entry that keeps whatever model the run already has (selecting it changes nothing). */
+export const KEEP_MODEL = "runner";
+
+/** Models a run can be switched to: the Claude provider's set plus the aliases the SDK resolves (Claude Code
+ * `model` setting such as "sonnet"). The ids are what `POST /sessions/{id}/model` takes. Override per daemon with
+ * `HF_SDK_RUNNER_MODELS` (`id=Label,id=Label`). */
+export const DEFAULT_MODELS: readonly ProviderModel[] = [
+  { id: "claude-opus-5-5", label: "Opus 5.5" },
+  { id: "claude-fable-5-2", label: "Fable 5.2" },
+  { id: "claude-fable-5-1", label: "Fable 5.1" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+  { id: "claude-sonnet-5", label: "Sonnet 5" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+  { id: "opus", label: "opus (alias)" },
+  { id: "fable", label: "fable (alias)" },
+  { id: "sonnet", label: "sonnet (alias)" },
+  { id: "haiku", label: "haiku (alias)" },
+];
+
+export function parseModels(text: string | undefined): ProviderModel[] | undefined {
+  const out: ProviderModel[] = [];
+  for (const part of (text ?? "").split(",").map((p) => p.trim()).filter(Boolean)) {
+    const eq = part.indexOf("=");
+    const id = (eq > 0 ? part.slice(0, eq) : part).trim();
+    if (id) out.push({ id, label: eq > 0 ? part.slice(eq + 1).trim() || id : id });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const KEEP: ProviderModel = { id: KEEP_MODEL, label: "sdk-runner (run's current model)", isDefault: true };
+
 export interface ProviderDeps {
+  /** Selectable models (default `DEFAULT_MODELS`). */
+  models?: readonly ProviderModel[];
   roster: Roster;
   fetchImpl?: Fetch;
   pollMs?: number;
@@ -83,6 +118,8 @@ interface Attached {
   timer: ReturnType<typeof setInterval> | null;
   busy: boolean;
   ticks: number;
+  /** The run's model as last read from the runner or set from Paseo. */
+  model: string | null;
   down: boolean;
   /** Texts steered from Paseo: Paseo already shows them, so the runner's echo of each is not published again. */
   echo: string[];
@@ -156,7 +193,20 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const attached = new Map<string, Attached>();
   const pollMs = deps.pollMs ?? 1000;
   const dirExists = deps.dirExists ?? realDirExists;
+  const models: readonly ProviderModel[] = [KEEP, ...(deps.models ?? DEFAULT_MODELS)];
   let closed = false;
+
+  /** Catalog models plus the run's own model when it is not listed, so the picker always shows the real one. */
+  function configState(current: string | null | undefined): ProviderConfigState {
+    const known = !current || models.some((m) => m.id === current);
+    return {
+      model: current || KEEP_MODEL,
+      models: known ? models : [...models, { id: current!, label: current! }],
+      modes: [{ id: "attach", label: "Attach" }],
+      mode: "attach",
+      thinkingOptions: [],
+    };
+  }
 
   const emit = (event: ProviderEvent) => {
     if (closed) return;
@@ -366,6 +416,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       timer: null,
       busy: false,
       ticks: 0,
+      model: session.model ?? null,
       down: false,
       echo: [],
       prompts: new Set(),
@@ -389,6 +440,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       await pump(input.sessionId, st);
     }
     emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+    emit({ type: "session.config", sessionId: input.sessionId, config: configState(st.model) });
     if (st.live) await syncApprovals(input.sessionId, st).catch(() => undefined); // a prompt already waiting shows at once
     if (st.live) st.timer = setInterval(() => void tick(input.sessionId, st), pollMs);
     else finish(input.sessionId, st);
@@ -429,9 +481,9 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
           type: "catalog",
           requestId: input.requestId,
           catalog: {
-            models: [{ id: "runner", label: "sdk-runner (attached)" }],
+            models: [...models],
             modes: [{ id: "attach", label: "Attach" }],
-            defaultModel: "runner",
+            defaultModel: KEEP_MODEL,
             defaultMode: "attach",
           },
         });
@@ -453,6 +505,22 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         if (!st) throw new Error("session is not attached");
         if (!st.live) throw new Error("the run has ended: nothing to interrupt");
         await st.client.interrupt(st.runnerId);
+        emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+      case "session.configure": {
+        const st = attached.get(input.sessionId);
+        if (!st) throw new Error("session is not attached");
+        const { model } = input.changes;
+        if (input.changes.mode || input.changes.thinkingOption || input.changes.providerOptions) {
+          throw new Error("an attached run only takes a model change");
+        }
+        if (model !== undefined && model !== KEEP_MODEL) {
+          if (!st.live) throw new Error("the run has ended: its model cannot change");
+          await st.client.setModel(st.runnerId, model); // the runner persists it on the index row (a resume keeps it)
+          st.model = model;
+        }
+        emit({ type: "session.config", sessionId: input.sessionId, config: configState(st.model) });
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }

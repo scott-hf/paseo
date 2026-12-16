@@ -34,6 +34,7 @@ export interface SessionRow {
   cwd?: string;
   work_id?: string;
   todo_id?: string;
+  model?: string | null;
   created_at?: string;
   updated_at?: string;
   [key: string]: unknown;
@@ -103,6 +104,11 @@ export class RunnerClient {
 
   async interrupt(id: string): Promise<void> {
     await this.call("POST", `/sessions/${encodeURIComponent(id)}/interrupt`);
+  }
+
+  /** Switch the model of a live run (`ClaudeSDKClient.set_model`); `null` returns it to the runner default. */
+  async setModel(id: string, model: string | null): Promise<void> {
+    await this.call("POST", `/sessions/${encodeURIComponent(id)}/model`, { model });
   }
 
   /** The machine's pending tool-permission requests (all sessions of the runner; callers filter by session_id). */

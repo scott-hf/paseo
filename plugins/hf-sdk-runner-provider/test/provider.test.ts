@@ -222,7 +222,7 @@ test("attach only: opening without persistence fails, and no session is ever sta
   await h.waitFor((e) => e.type === "session.ready");
   await h.send({ type: "session.close", requestId: "close-1", sessionId: "paseo-1" });
   await h.waitFor((e) => e.type === "request.completed" && e.requestId === "close-1");
-  expect(runner.requests.filter((r) => r.method === "POST" && !/\/(steer|interrupt)$/.test(r.path))).toEqual([]);
+  expect(runner.requests.filter((r) => r.method === "POST" && !/\/(steer|interrupt|model)$/.test(r.path))).toEqual([]);
   expect(runner.calls("POST", "/stop")).toHaveLength(0);
 });
 
@@ -397,4 +397,32 @@ test("a decision the runner could not take keeps the prompt open with a warning;
   expect(permissionEvents(h.events, "session.permission_resolved")).toHaveLength(0);
   runner.sessions.get("sess-1")!.live = false;
   await h.waitFor((e) => e.type === "session.permission_resolved" && e.permissionId === "req-1", 4000);
+});
+
+test("the catalog lists the Claude models and a model change reaches the runner", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send({ type: "catalog", requestId: "cat-1" });
+  const cat = (await h.waitFor((e) => e.type === "catalog")) as any;
+  const ids = cat.catalog.models.map((m: any) => m.id);
+  expect(ids).toEqual(expect.arrayContaining(["runner", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5", "sonnet"]));
+  expect(cat.catalog.defaultModel).toBe("runner");
+
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  await h.send({ type: "session.configure", requestId: "cfg-1", sessionId: "paseo-1", changes: { model: "claude-opus-5-5" } });
+  await h.waitFor((e) => e.type === "request.completed" && e.requestId === "cfg-1");
+  expect(runner.calls("POST", "/model")[0]?.body).toEqual({ model: "claude-opus-5-5" });
+  expect(runner.sessions.get("sess-1")!.model).toBe("claude-opus-5-5");
+  const cfg = h.events.filter((e) => e.type === "session.config").at(-1) as any;
+  expect(cfg.config.model).toBe("claude-opus-5-5");
+
+  await h.send({ type: "session.configure", requestId: "cfg-2", sessionId: "paseo-1", changes: { model: "runner" } });
+  await h.waitFor((e) => e.type === "request.completed" && e.requestId === "cfg-2");
+  expect(runner.calls("POST", "/model")).toHaveLength(1);
+
+  runner.sessions.get("sess-1")!.live = false;
+  await h.send({ type: "session.configure", requestId: "cfg-3", sessionId: "paseo-1", changes: { model: "sonnet" } });
+  await h.waitFor((e) => e.type === "request.failed" && e.requestId === "cfg-3");
 });
