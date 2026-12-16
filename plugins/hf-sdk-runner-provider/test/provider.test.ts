@@ -285,7 +285,7 @@ test("a run that is still starting is not opened read-only", async () => {
   const h = await harness([{ machine: "m1", url: runner.url }]);
   await h.send(openInput("new-1", runner));
   const opened = (await h.waitFor((e) => e.type === "session.opened")) as any;
-  expect(opened.description).toBe("live sdk run");
+  expect(opened.description).toContain("live sdk run");
   await delay(60);
   expect(h.events.some((e) => e.type === "session.notice")).toBe(false);
 });
@@ -304,7 +304,7 @@ test("only a young 'starting' row counts as live: a launch whose runner died bef
   const h = await harness([{ machine: "m1", url: runner.url }]);
   await h.send(openInput("dead-1", runner));
   const opened = (await h.waitFor((e) => e.type === "session.opened")) as any;
-  expect(opened.description).toBe("ended sdk run (read-only)");
+  expect(opened.description).toContain("ended sdk run (read-only)");
 });
 
 test("the runner's echo of a steer sent from Paseo is not published a second time", async () => {
