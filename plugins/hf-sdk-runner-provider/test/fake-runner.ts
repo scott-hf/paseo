@@ -52,7 +52,8 @@ export class FakeRunner {
   }
 
   add(session: Partial<FakeSession> & { session_id: string }): FakeSession {
-    const full: FakeSession = { live: true, records: [], status: "running", ...session };
+    // The runner's index statuses are starting, live, ended, error and orphaned (fleet_dashboard/sdk_host.py).
+    const full: FakeSession = { live: true, records: [], status: "live", ...session };
     this.sessions.set(full.session_id, full);
     return full;
   }
