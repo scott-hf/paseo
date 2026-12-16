@@ -9,8 +9,8 @@ import {
   type ProviderInput,
 } from "@getpaseo/plugin/server/provider";
 import contribute from "../index.server.js";
-import { STARTING_GRACE_MS, createHfSdkRunnerProvider, isLive } from "../server/provider.js";
-import { Roster, parseExplicitRunners } from "../server/runner.js";
+import { KEEP_MODEL, type ProviderDeps, STARTING_GRACE_MS, createHfSdkRunnerProvider, isLive } from "../server/provider.js";
+import { DashboardItems, ITEM_TITLE_PREFIX, Roster, parseExplicitRunners } from "../server/runner.js";
 import { FakeRunner } from "./fake-runner.js";
 
 const runners: FakeRunner[] = [];
@@ -29,9 +29,22 @@ async function fakeRunner(): Promise<FakeRunner> {
 const CONFIG = { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: false } as const;
 const text = (t: string) => ({ type: "text" as const, text: t });
 
-async function harness(refs: Array<{ machine: string; url: string }>, dirExists?: (p: string) => boolean) {
+async function harness(
+  refs: Array<{ machine: string; url: string }>,
+  dirExists?: (p: string) => boolean,
+  extra: Partial<ProviderDeps> = {},
+) {
   const roster = new Roster({ explicit: refs.map((r) => `${r.machine}=${r.url}`).join(",") });
-  const provider = createHfSdkRunnerProvider({ roster, pollMs: 15, ...(dirExists ? { dirExists } : {}) });
+  // a new run's item goes to the first fake (it also serves the dashboard's POST /api/items/new)
+  const items = refs[0] ? new DashboardItems(refs[0].url) : undefined;
+  const provider = createHfSdkRunnerProvider({
+    roster,
+    pollMs: 15,
+    machine: "m1",
+    ...(items ? { items } : {}),
+    ...(dirExists ? { dirExists } : {}),
+    ...extra,
+  });
   const connection = await provider.connect({ versions: [1], capabilities: PROVIDER_CAPABILITIES });
   connections.push(connection);
   const events: ProviderEvent[] = [];
@@ -211,13 +224,103 @@ test("a run that ends while followed turns read-only and cancels the active turn
   expect(h.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
 });
 
-test("attach only: opening without persistence fails, and no session is ever started or stopped", async () => {
+const newAgent = (model?: string): ProviderInput => ({
+  type: "session.open",
+  requestId: "new-1",
+  sessionId: "paseo-2",
+  config: { ...CONFIG, cwd: "E:/git/hf-spooler", ...(model ? { model } : {}) },
+  history: "skip",
+});
+const firstMessage = (t: string, id = "m-1"): ProviderInput => ({
+  type: "session.prompt",
+  sessionId: "paseo-2",
+  prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [text(t)] } },
+});
+
+test("new agent: the first message creates an ad hoc item, starts a run with the picker's model, and follows it", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent("claude-sonnet-5-5"));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  expect(runner.calls("POST", "/sessions")).toHaveLength(0); // nothing starts before the first message
+  await h.send(firstMessage("fix the flaky test\nmore detail"));
+  const result = (await h.waitFor((e) => e.type === "session.prompt_result" && e.sessionId === "paseo-2")) as any;
+  expect(result.result.type).toBe("turn");
+  const [item] = runner.calls("POST", "/api/items/new");
+  expect(item!.body).toMatchObject({
+    title: `${ITEM_TITLE_PREFIX}fix the flaky test`,
+    project: "hf-spooler",
+    derive_workspace: true,
+    path_override: "E:/git/hf-spooler",
+    summary: "fix the flaky test\nmore detail",
+    created_from: "paseo",
+    created_by_machine: "m1",
+  });
+  const [start] = runner.calls("POST", "/sessions");
+  expect(start!.body).toEqual({
+    work_id: "WI-9001",
+    prompt: "fix the flaky test\nmore detail",
+    cwd: "E:/git/hf-spooler",
+    model: "claude-sonnet-5-5",
+    launch_id: "paseo-paseo-2",
+  });
+  const saved = (await h.waitFor((e) => e.type === "session.persistence")) as any;
+  expect(saved.persistence.data).toMatchObject({ runnerSessionId: "run-1", runnerUrl: runner.url, machine: "m1", workId: "WI-9001" });
+  // the run is followed: its reply reaches Paseo, the echoed first message does not
+  runner.append("run-1", "AssistantMessage", { content: [{ text: "looking" }] });
+  await h.waitFor((e) => e.type === "timeline.item" && e.sessionId === "paseo-2" && (e.item as any).text === "looking");
+  expect(h.events.some((e) => e.type === "timeline.item" && e.item.type === "user_message")).toBe(false);
+  // a second message steers the started run
+  await h.send(firstMessage("also check CI", "m-2"));
+  await h.waitFor((e) => e.type === "session.prompt_result" && e.clientMessageId === "m-2");
+  expect(runner.calls("POST", "/run-1/steer")[0]!.body).toEqual({ text: "also check CI" });
+  expect(runner.calls("POST", "/sessions")).toHaveLength(1);
+});
+
+test("new agent: the default picker entry starts the run on the runner's default model (no model sent)", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent(KEEP_MODEL));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("hello"));
+  await h.waitFor((e) => e.type === "session.persistence");
+  expect(runner.calls("POST", "/sessions")[0]!.body).not.toHaveProperty("model");
+});
+
+test("new agent: a model picked before the first message is the one the run starts with", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent());
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send({ type: "session.configure", requestId: "cfg-1", sessionId: "paseo-2", changes: { model: "claude-opus-5-5" } });
+  await h.waitFor((e) => e.type === "request.completed" && e.requestId === "cfg-1");
+  expect(runner.calls("POST", "/model")).toHaveLength(0);
+  await h.send(firstMessage("hello"));
+  await h.waitFor((e) => e.type === "session.persistence");
+  expect(runner.calls("POST", "/sessions")[0]!.body.model).toBe("claude-opus-5-5");
+});
+
+test("new agent: an item the dashboard refuses starts no run and the message can be sent again", async () => {
+  const runner = await fakeRunner();
+  runner.itemDown = true;
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent("claude-sonnet-5-5"));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("hello"));
+  const failed = (await h.waitFor((e) => e.type === "session.prompt_result")) as any;
+  expect(failed.result.type).toBe("failed");
+  expect(failed.result.error.message).toContain("project unresolved");
+  expect(runner.calls("POST", "/sessions")).toHaveLength(0);
+  runner.itemDown = false;
+  await h.send(firstMessage("hello", "m-2"));
+  await h.waitFor((e) => e.type === "session.persistence");
+  expect(runner.calls("POST", "/sessions")).toHaveLength(1);
+});
+
+test("attach: an imported run is never started or stopped from Paseo", async () => {
   const runner = await fakeRunner();
   seed(runner);
   const h = await harness([{ machine: "m1", url: runner.url }]);
-  await h.send({ type: "session.open", requestId: "new-1", sessionId: "paseo-2", config: CONFIG, history: "skip" });
-  const failed = (await h.waitFor((e) => e.type === "request.failed" && e.requestId === "new-1")) as any;
-  expect(failed.error.message).toContain("cannot start one");
   await h.send(openInput("sess-1", runner));
   await h.waitFor((e) => e.type === "session.ready");
   await h.send({ type: "session.close", requestId: "close-1", sessionId: "paseo-1" });

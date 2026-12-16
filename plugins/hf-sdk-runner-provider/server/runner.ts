@@ -1,6 +1,7 @@
-// HTTP client for the HF sdk-runner (hf-spooler sdk_runner/server.py) and the fleet roster that says where
-// the runners are. Attach only: this file has no call that starts a session (POST /sessions) on purpose, so a
-// Paseo front end can never become a second writer of a run.
+// HTTP client for the HF sdk-runner (hf-spooler sdk_runner/server.py), the fleet roster that says where the
+// runners are, and the dashboard's item route a new run is tracked on. `start` (POST /sessions) is called only
+// for a Paseo "new agent" (Scott, 2026-12-16): that run is Paseo's own, so Paseo is its first writer, never a
+// second one; an imported run is still attach-only.
 
 export type Fetch = typeof fetch;
 
@@ -78,6 +79,23 @@ export class RunnerClient {
     return Array.isArray(body.sessions) ? body.sessions : [];
   }
 
+  /**
+   * Start a run (`POST /sessions`). The runner needs `work_id` and `prompt`; `model` omitted = the runner's
+   * default. `launch_id` makes a retry return the run it already started (runner launch-id idempotency).
+   */
+  async start(request: StartRequest): Promise<{ sessionId: string; duplicate: boolean }> {
+    const body = await this.call("POST", "/sessions", {
+      work_id: request.workId,
+      prompt: request.prompt,
+      ...(request.cwd ? { cwd: request.cwd } : {}),
+      ...(request.model ? { model: request.model } : {}),
+      ...(request.launchId ? { launch_id: request.launchId } : {}),
+    });
+    const sessionId = String(body.session_id ?? "");
+    if (!sessionId) throw new RunnerError(`runner ${this.ref.machine} started no session`, 502);
+    return { sessionId, duplicate: Boolean(body.duplicate) };
+  }
+
   async session(id: string): Promise<{ session: SessionRow }> {
     return this.call("GET", `/sessions/${encodeURIComponent(id)}`);
   }
@@ -137,7 +155,85 @@ export class RunnerClient {
   }
 }
 
-/** One row of `GET /approvals` (sdk_runner/approvals.py ApprovalBroker.pending). Times are epoch seconds. */
+export interface StartRequest {
+  workId: string;
+  prompt: string;
+  cwd?: string;
+  model?: string;
+  launchId?: string;
+}
+
+// ------------------------------------------------------------------------------------- ad hoc work item
+
+/** The fleet dashboard (hub) the work item of a new run is created on; override with `HF_DASHBOARD_URL`. */
+export const DEFAULT_DASHBOARD_URL = "http://192.168.12.201:8789"; // machine-ok: hub fallback, like resident_agent digest_toast
+export const ITEM_TITLE_PREFIX = "Ad hoc (Paseo): ";
+
+export interface AdhocItemRequest {
+  /** The user's first message: the item's brief. */
+  prompt: string;
+  /** The folder the run starts in, on the runner's machine. */
+  cwd: string;
+  machine: string;
+}
+
+/** Creates the tracked work item a new run needs (the runner refuses `POST /sessions` without a work_id). */
+export interface ItemCreator {
+  create(request: AdhocItemRequest): Promise<{ workId: string }>;
+}
+
+function folderName(cwd: string): string {
+  return cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "git";
+}
+
+/**
+ * The dashboard's one item-creation route, `POST /api/items/new` (the route the fleet connector's `item_new`
+ * uses; hf-spooler fleet_dashboard/routes/design_tasks_docs.py `api_item_new`): no private tracker write. The
+ * project is the folder's name resolved by the dashboard (`derive_workspace`), the folder itself is the item's
+ * workspace (`path_override`), and the first message is the item's summary.
+ */
+export class DashboardItems implements ItemCreator {
+  constructor(
+    private readonly baseUrl: string = DEFAULT_DASHBOARD_URL,
+    private readonly fetchImpl: Fetch = fetch,
+    private readonly timeoutMs = 30_000,
+  ) {}
+
+  async create(request: AdhocItemRequest): Promise<{ workId: string }> {
+    const firstLine = request.prompt.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "ad hoc run";
+    const title = ITEM_TITLE_PREFIX + (firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/api/items/new`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title,
+          project: folderName(request.cwd),
+          derive_workspace: true,
+          path_override: request.cwd,
+          summary: request.prompt.slice(0, 8000),
+          acceptance_criteria: [firstLine.slice(0, 300)],
+          origin: "owner", // typed by the owner in Paseo
+          created_from: "paseo",
+          created_by_role: "paseo",
+          created_by_machine: request.machine,
+        }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      throw new Error(`dashboard ${this.baseUrl} unreachable: ${(error as Error).message ?? error}`);
+    }
+    const body: any = await res.json().catch(() => ({}));
+    const workId = String(body?.work_id ?? "");
+    if (!res.ok || body?.ok === false || !/^WI-\w+$/.test(workId)) {
+      throw new Error(`work item not created: ${String(body?.message ?? `HTTP ${res.status}`)}`);
+    }
+    return { workId };
+  }
+}
+
+/** One row of `GET /approvals`(sdk_runner/approvals.py ApprovalBroker.pending). Times are epoch seconds. */
 export interface PendingApproval {
   request_id: string;
   session_id: string;

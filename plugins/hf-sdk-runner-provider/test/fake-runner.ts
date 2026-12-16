@@ -33,6 +33,9 @@ export class FakeRunner {
   readonly approvals: Array<{ request_id: string; session_id: string; tool: string; input_excerpt: string; created: number; deny_at: number }> = [];
   readonly decisions: Array<{ request_id: string; decision: string; message?: string }> = [];
   decideDown = false;
+  /** `POST /api/items/new` refuses (dashboard could not create the item). */
+  itemDown = false;
+  readonly launches = new Map<string, string>();
   url = "";
   private server: Server | null = null;
 
@@ -92,6 +95,23 @@ export class FakeRunner {
     const parts = url.pathname.split("/").filter(Boolean);
     const forced = this.forced.get(parts[2] ?? "");
     if (forced) return send(forced.status, { ok: false, message: forced.message });
+    // The dashboard's item route (fleet_dashboard api_item_new), served by the same fake for a new run's item.
+    if (method === "POST" && url.pathname === "/api/items/new") {
+      if (this.itemDown) return send(400, { ok: false, message: "project unresolved" });
+      return send(200, { ok: true, work_id: `WI-9${String(this.calls("POST", "/api/items/new").length).padStart(3, "0")}` });
+    }
+    // POST /sessions (sdk_runner/server.py _start): work_id and prompt required; a known launch_id is idempotent.
+    if (method === "POST" && url.pathname === "/sessions") {
+      if (!body.work_id) return send(400, { ok: false, message: "work_id is required" });
+      if (!String(body.prompt ?? "").trim()) return send(400, { ok: false, message: "prompt is required" });
+      const known = body.launch_id ? this.launches.get(body.launch_id) : undefined;
+      if (known) return send(200, { ok: true, session_id: known, duplicate: true });
+      const id = `run-${this.sessions.size + 1}`;
+      this.add({ session_id: id, status: "starting", live: false, cwd: body.cwd, work_id: body.work_id, model: body.model ?? null });
+      this.append(id, "UserMessage", { content: [{ text: body.prompt }] });
+      if (body.launch_id) this.launches.set(body.launch_id, id);
+      return send(200, { ok: true, session_id: id });
+    }
     if (method === "GET" && url.pathname === "/sessions") {
       return send(200, { ok: true, sessions: [...this.sessions.values()].map((s) => this.row(s)) });
     }

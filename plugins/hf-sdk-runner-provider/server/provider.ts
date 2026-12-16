@@ -10,9 +10,11 @@ import {
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { TranscriptMapper } from "./mapping.js";
 import {
+  DashboardItems,
+  type ItemCreator,
   RunnerClient,
   RunnerError,
   type Fetch,
@@ -22,12 +24,14 @@ import {
   type SessionRow,
 } from "./runner.js";
 
-// Attach-only Paseo provider over the HF sdk-runner HTTP API (hf-spooler sdk_runner/server.py, DOC-0751).
+// Paseo provider over the HF sdk-runner HTTP API (hf-spooler sdk_runner/server.py, DOC-0751, DOC-0781).
 //
 // The sdk-runner owns every run. This provider lists live runs of every fleet machine, follows one by polling
-// its transcript, and forwards steer and interrupt. It never calls POST /sessions, never resumes a transcript
-// with `claude --resume` and never stops a run (session.close only stops following), so Paseo is a second
-// front end of a run, never a second writer.
+// its transcript, and forwards steer and interrupt. A Paseo "new agent" (Scott, 2026-12-16) starts a run: its
+// first message creates an ad hoc work item on the dashboard (the runner needs a work_id), then POST /sessions
+// on this machine's runner with the picker's model and the agent's cwd, then the run is followed like an
+// imported one. It never resumes a transcript with `claude --resume` and never stops a run (session.close only
+// stops following), so an imported run never gets a second writer.
 
 export const PROVIDER_ID = "hf-sdk-runner";
 const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence", "permission", "session.configure"] as const;
@@ -62,7 +66,7 @@ export function parseModels(text: string | undefined): ProviderModel[] | undefin
   return out.length > 0 ? out : undefined;
 }
 
-const KEEP: ProviderModel = { id: KEEP_MODEL, label: "sdk-runner (run's current model)", isDefault: true };
+const KEEP: ProviderModel = { id: KEEP_MODEL, label: "sdk-runner (runner default; an imported run keeps its model)", isDefault: true };
 
 export interface ProviderDeps {
   /** Selectable models (default `DEFAULT_MODELS`). */
@@ -74,6 +78,19 @@ export interface ProviderDeps {
   finishedPerMachine?: number;
   /** Whether a directory exists on the daemon host (tests inject; default is a real stat). */
   dirExists?: (path: string) => boolean;
+  /** Creates the work item of a new run (default: the dashboard's `POST /api/items/new`). */
+  items?: ItemCreator;
+  /** The runner a new run starts on (default: the first roster entry, the local runner on a fleet daemon). */
+  startRunner?: () => Promise<RunnerRef>;
+  /** This machine's name, recorded on the new item (default `os.hostname()`). */
+  machine?: string;
+}
+
+/** A Paseo "new agent" whose run starts with its first message. */
+interface Pending {
+  cwd: string;
+  model: string | null;
+  starting: boolean;
 }
 
 function realDirExists(path: string): boolean {
@@ -179,8 +196,8 @@ export function isLive(row: SessionRow | undefined, now: number = Date.now()): b
 export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistration {
   return {
     id: PROVIDER_ID,
-    label: "HF sdk-runner (attach)",
-    description: "Follow and steer live sdk-runner sessions of the fleet. It never starts a session.",
+    label: "HF sdk-runner",
+    description: "Follow and steer the fleet's sdk-runner sessions; a new agent starts a run on an ad hoc work item.",
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("hf-sdk-runner needs provider protocol 1");
       return createConnection(deps, negotiateProviderCapabilities(request.capabilities, SUPPORTED));
@@ -191,6 +208,15 @@ export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistrat
 function createConnection(deps: ProviderDeps, capabilities: readonly string[]): ProviderConnection {
   const listeners = new Set<(event: ProviderEvent) => void>();
   const attached = new Map<string, Attached>();
+  const pending = new Map<string, Pending>();
+  const items = deps.items ?? new DashboardItems(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl);
+  const startRunner =
+    deps.startRunner ??
+    (async () => {
+      const [first] = await deps.roster.runners();
+      if (!first) throw new Error("no sdk-runner is known on this machine");
+      return first;
+    });
   const pollMs = deps.pollMs ?? 1000;
   const dirExists = deps.dirExists ?? realDirExists;
   const models: readonly ProviderModel[] = [KEEP, ...(deps.models ?? DEFAULT_MODELS)];
@@ -392,21 +418,10 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     }
   }
 
-  async function open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
-    const data = input.persistence?.data as Persisted | undefined;
-    if (!data?.runnerSessionId) {
-      // A "new agent" in Paseo reaches here without persistence: refuse, never start a run.
-      throw new Error("hf-sdk-runner only attaches to a running sdk-runner session; it cannot start one");
-    }
-    const client = await locate(data);
-    const { session } = await client.session(data.runnerSessionId);
-    const persistence = {
-      version: 1,
-      data: { runnerSessionId: data.runnerSessionId, runnerUrl: client.ref.url, machine: client.ref.machine },
-    };
-    const st: Attached = {
+  function newAttached(client: RunnerClient, runnerId: string, session: SessionRow): Attached {
+    return {
       client,
-      runnerId: data.runnerSessionId,
+      runnerId,
       mapper: new TranscriptMapper(),
       since: 0,
       live: isLive(session),
@@ -422,6 +437,75 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       prompts: new Set(),
       answered: new Set(),
     };
+  }
+
+  /** A "new agent": no run yet. It opens empty; its first message starts the run (`startRun`). */
+  function openNew(input: Extract<ProviderInput, { type: "session.open" }>): void {
+    const model = input.config.model && input.config.model !== KEEP_MODEL ? input.config.model : null;
+    pending.set(input.sessionId, { cwd: input.config.cwd, model, starting: false });
+    emit({
+      type: "session.opened",
+      requestId: input.requestId,
+      sessionId: input.sessionId,
+      capabilities,
+      restoration: "core",
+      title: "new sdk run",
+      description: "new sdk run: the first message creates an ad hoc work item and starts the run",
+      cwd: localCwd(input.config.cwd, dirExists),
+    });
+    emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+    emit({ type: "session.config", sessionId: input.sessionId, config: configState(model) });
+  }
+
+  /** First message of a new agent: ad hoc work item, POST /sessions with the picker's model, then follow the run. */
+  async function startRun(sessionId: string, pend: Pending, text: string, clientMessageId: string): Promise<void> {
+    const reply = (message: string) =>
+      emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "failed", error: { message } } });
+    if (pend.starting) return reply("the run is still starting: send this again once it has started");
+    pend.starting = true;
+    try {
+      const ref = await startRunner();
+      const client = new RunnerClient(ref, deps.fetchImpl);
+      const { workId } = await items.create({ prompt: text, cwd: pend.cwd, machine: deps.machine ?? hostname() });
+      const { sessionId: runnerId } = await client.start({
+        workId,
+        prompt: text,
+        cwd: pend.cwd,
+        ...(pend.model ? { model: pend.model } : {}),
+        launchId: `paseo-${sessionId}`,
+      });
+      const { session } = await client.session(runnerId);
+      const st = newAttached(client, runnerId, { ...session, live: true }); // a just-started run reads "starting"
+      st.model = session.model ?? pend.model;
+      st.echo.push(text); // Paseo already shows the first message
+      st.pendingTurnId = "turn-1";
+      pending.delete(sessionId);
+      attached.set(sessionId, st);
+      emit({
+        type: "session.persistence",
+        sessionId,
+        persistence: { version: 1, data: { runnerSessionId: runnerId, runnerUrl: ref.url, machine: ref.machine, workId } },
+      });
+      emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId: "turn-1" } });
+      notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, tracked on ${workId}.`);
+      emit({ type: "session.config", sessionId, config: configState(st.model) });
+      st.timer = setInterval(() => void tick(sessionId, st), pollMs);
+    } catch (error) {
+      pend.starting = false;
+      reply(`run not started: ${(error as Error).message ?? error}`);
+    }
+  }
+
+  async function open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
+    const data = input.persistence?.data as Persisted | undefined;
+    if (!data?.runnerSessionId) return openNew(input);
+    const client = await locate(data);
+    const { session } = await client.session(data.runnerSessionId);
+    const persistence = {
+      version: 1,
+      data: { runnerSessionId: data.runnerSessionId, runnerUrl: client.ref.url, machine: client.ref.machine },
+    };
+    const st = newAttached(client, data.runnerSessionId, session);
     attached.set(input.sessionId, st);
     emit({
       type: "session.opened",
@@ -451,13 +535,15 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     const reply = (message: string) =>
       emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId, result: { type: "failed", error: { message } } });
     const st = attached.get(input.sessionId);
-    if (!st) return reply("session is not attached");
+    const pend = pending.get(input.sessionId);
+    if (!st && !pend) return reply("session is not attached");
     if (input.prompt.input.type !== "message") return reply("commands are not supported by an attached run");
     const text = input.prompt.input.content
       .map((part) => (part.type === "text" ? part.text : ""))
       .join("\n")
       .trim();
     if (!text) return reply("only text messages can be sent to an attached run");
+    if (!st) return startRun(input.sessionId, pend!, text, clientMessageId);
     if (!st.live) return reply("the run has ended: this session is read-only");
     try {
       // Both deliveries are a steer: injected mid-turn, queued for the next turn when idle (never a new writer).
@@ -510,10 +596,18 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       }
       case "session.configure": {
         const st = attached.get(input.sessionId);
-        if (!st) throw new Error("session is not attached");
+        const pend = pending.get(input.sessionId);
+        if (!st && !pend) throw new Error("session is not attached");
         const { model } = input.changes;
         if (input.changes.mode || input.changes.thinkingOption || input.changes.providerOptions) {
           throw new Error("an attached run only takes a model change");
+        }
+        if (!st) {
+          // before the first message: the model the run will start with
+          if (model !== undefined) pend!.model = model && model !== KEEP_MODEL ? model : null;
+          emit({ type: "session.config", sessionId: input.sessionId, config: configState(pend!.model) });
+          emit({ type: "request.completed", requestId: input.requestId });
+          return;
         }
         if (model !== undefined && model !== KEEP_MODEL) {
           if (!st.live) throw new Error("the run has ended: its model cannot change");
@@ -529,6 +623,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         const st = attached.get(input.sessionId);
         if (st) stopPolling(st);
         attached.delete(input.sessionId);
+        pending.delete(input.sessionId);
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }
@@ -558,6 +653,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     async close() {
       closed = true;
       for (const st of attached.values()) stopPolling(st);
+      pending.clear();
       attached.clear();
       listeners.clear();
     },
