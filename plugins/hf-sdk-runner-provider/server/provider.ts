@@ -209,7 +209,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const listeners = new Set<(event: ProviderEvent) => void>();
   const attached = new Map<string, Attached>();
   const pending = new Map<string, Pending>();
-  const items = deps.items ?? new DashboardItems(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl);
+  const items = deps.items ?? new DashboardItems(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl, undefined, process.env.HF_ADHOC_PROJECT || undefined);
   const startRunner =
     deps.startRunner ??
     (async () => {

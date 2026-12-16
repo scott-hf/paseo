@@ -317,6 +317,20 @@ test("new agent: an item the dashboard refuses starts no run and the message can
   expect(runner.calls("POST", "/sessions")).toHaveLength(1);
 });
 
+test("new agent: a folder that is no tracker project gets its item on the fallback project, the folder still its workspace", async () => {
+  const runner = await fakeRunner();
+  runner.knownProjects = ["AutomationPortal", "PrjWatchBuilder"];
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent("claude-sonnet-5-5"));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("hello"));
+  await h.waitFor((e) => e.type === "session.persistence");
+  const items = runner.calls("POST", "/api/items/new");
+  expect(items.map((c) => c.body.project)).toEqual(["hf-spooler", "AutomationPortal"]);
+  expect(items[1]!.body.path_override).toBe("E:/git/hf-spooler");
+  expect(runner.calls("POST", "/sessions")[0]!.body).toMatchObject({ work_id: "WI-9002", cwd: "E:/git/hf-spooler" });
+});
+
 test("attach: an imported run is never started or stopped from Paseo", async () => {
   const runner = await fakeRunner();
   seed(runner);

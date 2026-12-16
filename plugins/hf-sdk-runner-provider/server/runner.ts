@@ -168,6 +168,8 @@ export interface StartRequest {
 /** The fleet dashboard (hub) the work item of a new run is created on; override with `HF_DASHBOARD_URL`. */
 export const DEFAULT_DASHBOARD_URL = "http://192.168.12.201:8789"; // machine-ok: hub fallback, like resident_agent digest_toast
 export const ITEM_TITLE_PREFIX = "Ad hoc (Paseo): ";
+/** The tracker project of an item whose folder is no tracker project (framework repos); override `HF_ADHOC_PROJECT`. */
+export const DEFAULT_ADHOC_PROJECT = "AutomationPortal";
 
 export interface AdhocItemRequest {
   /** The user's first message: the item's brief. */
@@ -189,7 +191,8 @@ function folderName(cwd: string): string {
 /**
  * The dashboard's one item-creation route, `POST /api/items/new` (the route the fleet connector's `item_new`
  * uses; hf-spooler fleet_dashboard/routes/design_tasks_docs.py `api_item_new`): no private tracker write. The
- * project is the folder's name resolved by the dashboard (`derive_workspace`), the folder itself is the item's
+ * project is the folder's name resolved by the dashboard (`derive_workspace`), else the fallback project (a folder
+ * the tracker's project select does not know, e.g. a framework repo); the folder itself is always the item's
  * workspace (`path_override`), and the first message is the item's summary.
  */
 export class DashboardItems implements ItemCreator {
@@ -197,9 +200,25 @@ export class DashboardItems implements ItemCreator {
     private readonly baseUrl: string = DEFAULT_DASHBOARD_URL,
     private readonly fetchImpl: Fetch = fetch,
     private readonly timeoutMs = 30_000,
+    private readonly fallbackProject: string = DEFAULT_ADHOC_PROJECT,
   ) {}
 
   async create(request: AdhocItemRequest): Promise<{ workId: string }> {
+    const project = folderName(request.cwd);
+    const first = await this.post(request, project);
+    if (first.workId) return { workId: first.workId };
+    // A folder that is no tracker project (a framework repo such as hf-spooler): the tracker's `project` select
+    // refuses it, so the item goes on the fallback project with the folder still its workspace (`path_override`).
+    if (this.fallbackProject && project.toLowerCase() !== this.fallbackProject.toLowerCase()
+        && /not an option|not a known project/i.test(first.message)) {
+      const second = await this.post(request, this.fallbackProject);
+      if (second.workId) return { workId: second.workId };
+      throw new Error(`work item not created: ${second.message}`);
+    }
+    throw new Error(`work item not created: ${first.message}`);
+  }
+
+  private async post(request: AdhocItemRequest, project: string): Promise<{ workId?: string; message: string }> {
     const firstLine = request.prompt.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "ad hoc run";
     const title = ITEM_TITLE_PREFIX + (firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine);
     let res: Response;
@@ -209,7 +228,7 @@ export class DashboardItems implements ItemCreator {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           title,
-          project: folderName(request.cwd),
+          project,
           derive_workspace: true,
           path_override: request.cwd,
           summary: request.prompt.slice(0, 8000),
@@ -227,9 +246,9 @@ export class DashboardItems implements ItemCreator {
     const body: any = await res.json().catch(() => ({}));
     const workId = String(body?.work_id ?? "");
     if (!res.ok || body?.ok === false || !/^WI-\w+$/.test(workId)) {
-      throw new Error(`work item not created: ${String(body?.message ?? `HTTP ${res.status}`)}`);
+      return { message: String(body?.message ?? `HTTP ${res.status}`) };
     }
-    return { workId };
+    return { workId, message: "" };
   }
 }
 
