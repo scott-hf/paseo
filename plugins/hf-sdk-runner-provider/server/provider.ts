@@ -47,6 +47,8 @@ interface Attached {
   busy: boolean;
   ticks: number;
   down: boolean;
+  /** Texts steered from Paseo: Paseo already shows them, so the runner's echo of each is not published again. */
+  echo: string[];
 }
 
 function title(ref: RunnerRef, row: SessionRow): string {
@@ -54,8 +56,12 @@ function title(ref: RunnerRef, row: SessionRow): string {
   return `${ref.machine} ${label} [${String(row.session_id).slice(0, 8)}]`;
 }
 
+// The runner's `live` flag means "this host holds the task right now"; it is false while a hosted launch is
+// still starting. A run that has not started yet is not a finished one, so it is not opened read-only.
+const NOT_STARTED = new Set(["starting", "queued", "pending"]);
+
 function isLive(row: SessionRow | undefined): boolean {
-  return Boolean(row?.live);
+  return Boolean(row?.live) || NOT_STARTED.has(String(row?.status ?? ""));
 }
 
 export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistration {
@@ -127,7 +133,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         },
         cwd: row.cwd || "/",
         title: title(ref, row),
-        description: isLive(row) ? `live (${row.status ?? "running"})` : `ended (${row.status ?? "done"})`,
+        description: isLive(row) ? "live" : `ended (${row.status ?? "done"})`,
         ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
       }))
       .filter((summary) => !query || `${summary.title} ${summary.cwd}`.toLowerCase().includes(query))
@@ -142,6 +148,13 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       if (rec.seq <= st.since) continue;
       for (const mapped of st.mapper.map(rec)) {
         if (mapped.kind === "item") {
+          if (mapped.item.type === "user_message") {
+            const echoed = st.echo.indexOf(mapped.item.text.trim());
+            if (echoed >= 0) {
+              st.echo.splice(echoed, 1);
+              continue;
+            }
+          }
           if (!st.activeTurnId) {
             st.turnCounter += 1;
             st.activeTurnId = st.pendingTurnId ?? `turn-${st.turnCounter}`;
@@ -233,6 +246,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       busy: false,
       ticks: 0,
       down: false,
+      echo: [],
     };
     attached.set(input.sessionId, st);
     emit({
@@ -272,6 +286,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     try {
       // Both deliveries are a steer: injected mid-turn, queued for the next turn when idle (never a new writer).
       const { injected } = await st.client.steer(st.runnerId, text);
+      st.echo.push(text);
       if (injected && st.activeTurnId) {
         emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId, result: { type: "steer", turnId: st.activeTurnId } });
       } else {

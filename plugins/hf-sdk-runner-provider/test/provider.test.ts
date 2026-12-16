@@ -257,3 +257,29 @@ test("the plugin registers one provider", () => {
   contribute({ registerProvider: (reg: any) => void registered.push(reg.id) } as any);
   expect(registered).toEqual(["hf-sdk-runner"]);
 });
+
+test("a run that is still starting is not opened read-only", async () => {
+  const runner = await fakeRunner();
+  runner.add({ session_id: "new-1", live: false, status: "starting", cwd: "/repo" });
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("new-1", runner));
+  const opened = (await h.waitFor((e) => e.type === "session.opened")) as any;
+  expect(opened.description).toBe("live sdk run");
+  await delay(60);
+  expect(h.events.some((e) => e.type === "session.notice")).toBe(false);
+});
+
+test("the runner's echo of a steer sent from Paseo is not published a second time", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  await h.send({ type: "session.prompt", sessionId: "paseo-1", prompt: { clientMessageId: "e1", delivery: "auto", input: { type: "message", content: [text("turn left")] } } });
+  await h.waitFor((e) => e.type === "session.prompt_result");
+  runner.append("sess-1", "UserMessage", { content: [{ text: "turn left" }] });
+  runner.append("sess-1", "UserMessage", { content: [{ text: "typed in the terminal" }] });
+  await h.waitFor((e) => e.type === "timeline.item" && (e as any).item.text === "typed in the terminal");
+  const users = h.events.filter((e) => e.type === "timeline.item" && (e as any).item.type === "user_message").map((e) => (e as any).item.text);
+  expect(users).toEqual(["do the thing", "typed in the terminal"]);
+});
