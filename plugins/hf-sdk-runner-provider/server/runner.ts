@@ -104,6 +104,41 @@ export class RunnerClient {
   async interrupt(id: string): Promise<void> {
     await this.call("POST", `/sessions/${encodeURIComponent(id)}/interrupt`);
   }
+
+  /** The machine's pending tool-permission requests (all sessions of the runner; callers filter by session_id). */
+  async approvals(): Promise<PendingApproval[]> {
+    const body = await this.call("GET", "/approvals");
+    return Array.isArray(body.pending)
+      ? body.pending.filter((p: any) => p && typeof p.request_id === "string" && typeof p.session_id === "string")
+      : [];
+  }
+
+  /**
+   * Answer one pending request. `already` is the runner's 404 (answered, timed out or unknown) or 409: another
+   * decider (the dashboard's ApprovalRelay) won the race, which is a normal outcome and never an error.
+   */
+  async decide(requestId: string, decision: "allow" | "deny", message?: string): Promise<"decided" | "already"> {
+    try {
+      await this.call("POST", `/approvals/${encodeURIComponent(requestId)}`, {
+        decision,
+        ...(message ? { message } : {}),
+      });
+      return "decided";
+    } catch (error) {
+      if (error instanceof RunnerError && (error.status === 404 || error.status === 409)) return "already";
+      throw error;
+    }
+  }
+}
+
+/** One row of `GET /approvals` (sdk_runner/approvals.py ApprovalBroker.pending). Times are epoch seconds. */
+export interface PendingApproval {
+  request_id: string;
+  session_id: string;
+  tool?: string;
+  input_excerpt?: string;
+  created?: number;
+  deny_at?: number;
 }
 
 // ---------------------------------------------------------------------------------------------- roster

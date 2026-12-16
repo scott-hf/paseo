@@ -283,3 +283,80 @@ test("the runner's echo of a steer sent from Paseo is not published a second tim
   const users = h.events.filter((e) => e.type === "timeline.item" && (e as any).item.type === "user_message").map((e) => (e as any).item.text);
   expect(users).toEqual(["do the thing", "typed in the terminal"]);
 });
+
+function pendingApproval(runner: FakeRunner, id: string, session = "sess-1", tool = "Bash") {
+  runner.approvals.push({ request_id: id, session_id: session, tool, input_excerpt: '{"command":"rm -rf x"}', created: 1, deny_at: 1801 });
+}
+const permissionEvents = (events: ProviderEvent[], type: "session.permission" | "session.permission_resolved") => events.filter((e) => e.type === type);
+const noFailures = (events: ProviderEvent[]) =>
+  events.every((e) => e.type !== "session.notice" && e.type !== "request.failed" && e.type !== "session.runtime_failed");
+
+test("a pending runner approval of the followed run becomes a Paseo permission prompt; another run's is ignored", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  pendingApproval(runner, "req-1");
+  pendingApproval(runner, "req-other", "other-session");
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  const shown = (await h.waitFor((e) => e.type === "session.permission")) as any;
+  expect(shown.request).toMatchObject({ id: "req-1", name: "Bash", kind: "tool", input: { command: "rm -rf x" }, metadata: { machine: "m1", denyAt: 1801 } });
+  pendingApproval(runner, "req-2", "sess-1", "Edit");
+  await h.waitFor((e) => e.type === "session.permission" && e.request.id === "req-2");
+  await delay(60);
+  expect(permissionEvents(h.events, "session.permission").map((e: any) => e.request.id)).toEqual(["req-1", "req-2"]);
+});
+
+test("answering in Paseo decides in the runner, closes the prompt once and never re-opens it", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  pendingApproval(runner, "req-1");
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.permission");
+  await h.send({ type: "session.permission", sessionId: "paseo-1", permissionId: "req-1", response: { behavior: "deny", message: "not that" } });
+  await h.waitFor((e) => e.type === "session.permission_resolved" && e.permissionId === "req-1");
+  expect(runner.decisions).toEqual([{ request_id: "req-1", decision: "deny", message: "not that" }]);
+  await delay(80);
+  expect(permissionEvents(h.events, "session.permission")).toHaveLength(1);
+  expect(permissionEvents(h.events, "session.permission_resolved")).toHaveLength(1);
+  expect(noFailures(h.events)).toBe(true);
+});
+
+test("the dashboard answering first closes the Paseo prompt with no error, and a late Paseo answer (409) is quiet", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  pendingApproval(runner, "req-1");
+  pendingApproval(runner, "req-2");
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.permission" && e.request.id === "req-2");
+  // the dashboard card decides req-1: it leaves the runner's pending list
+  runner.approvals.splice(0, 1);
+  await h.waitFor((e) => e.type === "session.permission_resolved" && e.permissionId === "req-1");
+  // req-2 is decided by the dashboard just before the Paseo click arrives: the runner answers 409
+  runner.approvals.splice(0, 1);
+  await h.send({ type: "session.permission", sessionId: "paseo-1", permissionId: "req-2", response: { behavior: "allow" } });
+  await h.waitFor((e) => e.type === "session.permission_resolved" && e.permissionId === "req-2");
+  expect(runner.calls("POST", "/approvals/req-2")).toHaveLength(1);
+  expect(runner.decisions).toEqual([]);
+  await delay(60);
+  expect(permissionEvents(h.events, "session.permission_resolved")).toHaveLength(2);
+  expect(noFailures(h.events)).toBe(true);
+});
+
+test("a decision the runner could not take keeps the prompt open with a warning; the run ending closes open prompts", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  pendingApproval(runner, "req-1");
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.permission");
+  runner.decideDown = true;
+  await h.send({ type: "session.permission", sessionId: "paseo-1", permissionId: "req-1", response: { behavior: "allow" } });
+  const warn = (await h.waitFor((e) => e.type === "session.notice" && e.notice.id === "permission-req-1")) as any;
+  expect(warn.notice.severity).toBe("warning");
+  expect(permissionEvents(h.events, "session.permission_resolved")).toHaveLength(0);
+  runner.sessions.get("sess-1")!.live = false;
+  await h.waitFor((e) => e.type === "session.permission_resolved" && e.permissionId === "req-1", 4000);
+});

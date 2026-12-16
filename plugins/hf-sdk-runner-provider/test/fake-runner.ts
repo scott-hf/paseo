@@ -28,6 +28,10 @@ export class FakeRunner {
   /** Forced reply for a route suffix, e.g. `{ steer: { status: 409, message: "not accepting" } }`. */
   readonly forced = new Map<string, { status: number; message: string }>();
   steerInjected = true;
+  /** Pending permission requests, as `GET /approvals` returns them (sdk_runner/approvals.py). */
+  readonly approvals: Array<{ request_id: string; session_id: string; tool: string; input_excerpt: string; created: number; deny_at: number }> = [];
+  readonly decisions: Array<{ request_id: string; decision: string; message?: string }> = [];
+  decideDown = false;
   url = "";
   private server: Server | null = null;
 
@@ -88,6 +92,18 @@ export class FakeRunner {
     if (forced) return send(forced.status, { ok: false, message: forced.message });
     if (method === "GET" && url.pathname === "/sessions") {
       return send(200, { ok: true, sessions: [...this.sessions.values()].map((s) => this.row(s)) });
+    }
+    if (parts[0] === "approvals") {
+      if (method === "GET") return send(200, { ok: true, pending: this.approvals });
+      if (method === "POST" && parts[1]) {
+        if (this.decideDown) return send(500, { ok: false, message: "runner broke" });
+        const index = this.approvals.findIndex((a) => a.request_id === parts[1]);
+        // the real runner: non-ok control is HTTP 409 (sdk_runner/server.py _result), here for an id already gone
+        if (index < 0) return send(409, { ok: false, message: `no pending approval ${parts[1]} (answered, timed out or unknown)` });
+        const [row] = this.approvals.splice(index, 1);
+        this.decisions.push({ request_id: row!.request_id, decision: body.decision, message: body.message });
+        return send(200, { ok: true, request_id: row!.request_id, decision: body.decision });
+      }
     }
     const session = parts[0] === "sessions" ? this.sessions.get(parts[1] ?? "") : undefined;
     if (parts[0] !== "sessions" || !session) return send(404, { ok: false, message: `unknown ${url.pathname}` });

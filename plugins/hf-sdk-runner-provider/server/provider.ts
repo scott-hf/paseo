@@ -3,11 +3,20 @@ import {
   type ProviderConnection,
   type ProviderEvent,
   type ProviderInput,
+  type ProviderPermissionRequest,
   type ProviderRegistration,
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
 import { TranscriptMapper } from "./mapping.js";
-import { RunnerClient, RunnerError, type Fetch, type RunnerRef, type Roster, type SessionRow } from "./runner.js";
+import {
+  RunnerClient,
+  RunnerError,
+  type Fetch,
+  type PendingApproval,
+  type RunnerRef,
+  type Roster,
+  type SessionRow,
+} from "./runner.js";
 
 // Attach-only Paseo provider over the HF sdk-runner HTTP API (hf-spooler sdk_runner/server.py, DOC-0751).
 //
@@ -17,7 +26,7 @@ import { RunnerClient, RunnerError, type Fetch, type RunnerRef, type Roster, typ
 // front end of a run, never a second writer.
 
 export const PROVIDER_ID = "hf-sdk-runner";
-const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence"] as const;
+const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence", "permission"] as const;
 const LIVE_CHECK_EVERY = 5; // polls between `GET /sessions/{id}` liveness checks
 
 export interface ProviderDeps {
@@ -49,6 +58,38 @@ interface Attached {
   down: boolean;
   /** Texts steered from Paseo: Paseo already shows them, so the runner's echo of each is not published again. */
   echo: string[];
+  /** Runner approval ids shown to Paseo as an open permission prompt, not yet resolved. */
+  prompts: Set<string>;
+  /** Ids answered from Paseo: a poll that read the list before the answer must not re-open them. */
+  answered: Set<string>;
+}
+
+function parseInput(excerpt: string | undefined): Record<string, unknown> {
+  // The runner sends a scrubbed, 400-char excerpt of the tool input: whole JSON when short, cut text when not.
+  try {
+    const parsed = JSON.parse(excerpt ?? "");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch {
+    // truncated
+  }
+  return excerpt ? { excerpt } : {};
+}
+
+function permissionRequest(row: PendingApproval, machine: string): ProviderPermissionRequest {
+  const tool = row.tool || "tool";
+  return {
+    id: row.request_id,
+    name: tool,
+    kind: "tool",
+    title: `Allow ${tool}?`,
+    description: row.input_excerpt || undefined,
+    input: parseInput(row.input_excerpt) as ProviderPermissionRequest["input"],
+    metadata: {
+      machine,
+      ...(typeof row.created === "number" ? { created: row.created } : {}),
+      ...(typeof row.deny_at === "number" ? { denyAt: row.deny_at } : {}),
+    },
+  };
 }
 
 function title(ref: RunnerRef, row: SessionRow): string {
@@ -178,6 +219,49 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     st.since = Math.max(st.since, maxSeq, ...records.map((r) => r.seq));
   }
 
+  function closePrompt(sessionId: string, st: Attached, id: string) {
+    if (!st.prompts.delete(id)) return;
+    emit({ type: "session.permission_resolved", sessionId, permissionId: id });
+  }
+
+  /**
+   * Mirror this run's pending runner approvals as Paseo permission prompts. A prompt that left the runner's list
+   * (answered by the dashboard card, timed out, or run ended) is closed with permission_resolved, never an error.
+   */
+  async function syncApprovals(sessionId: string, st: Attached): Promise<void> {
+    let pending: PendingApproval[] = [];
+    try {
+      pending = await st.client.approvals();
+    } catch (error) {
+      if (!(error instanceof RunnerError && error.status === 404)) throw error; // a runner without /approvals has none
+    }
+    const rows = pending.filter((row) => row.session_id === st.runnerId);
+    const open = new Set(rows.map((row) => row.request_id));
+    for (const row of rows) {
+      if (st.prompts.has(row.request_id) || st.answered.has(row.request_id)) continue;
+      st.prompts.add(row.request_id);
+      emit({ type: "session.permission", sessionId, request: permissionRequest(row, st.client.ref.machine) });
+    }
+    for (const id of [...st.prompts]) if (!open.has(id)) closePrompt(sessionId, st, id);
+    for (const id of [...st.answered]) if (!open.has(id)) st.answered.delete(id);
+  }
+
+  async function permission(input: Extract<ProviderInput, { type: "session.permission" }>): Promise<void> {
+    const st = attached.get(input.sessionId);
+    if (!st) return;
+    const id = input.permissionId;
+    const { response } = input;
+    try {
+      // "already" (HTTP 404/409) means the dashboard or the deny timeout answered first: close the prompt quietly.
+      await st.client.decide(id, response.behavior, response.behavior === "deny" ? response.message : undefined);
+      st.answered.add(id);
+      closePrompt(input.sessionId, st, id);
+    } catch (error) {
+      // The runner was unreachable or refused the answer: the prompt stays open so it can be answered again.
+      notice(input.sessionId, `permission-${id}`, "warning", `Answer not delivered, try again: ${(error as Error).message}`);
+    }
+  }
+
   function stopPolling(st: Attached) {
     if (st.timer) clearInterval(st.timer);
     st.timer = null;
@@ -186,6 +270,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   function finish(sessionId: string, st: Attached) {
     st.live = false;
     stopPolling(st);
+    for (const id of [...st.prompts]) closePrompt(sessionId, st, id);
     if (st.activeTurnId) {
       emit({ type: "session.turn", sessionId, turnId: st.activeTurnId, state: "canceled" });
       st.activeTurnId = null;
@@ -203,6 +288,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         ended = !isLive(session);
       }
       await pump(sessionId, st);
+      if (!ended) await syncApprovals(sessionId, st);
       if (st.down) {
         st.down = false;
         notice(sessionId, "runner-down", "info", "Runner reachable again.", true);
@@ -247,6 +333,8 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       ticks: 0,
       down: false,
       echo: [],
+      prompts: new Set(),
+      answered: new Set(),
     };
     attached.set(input.sessionId, st);
     emit({
@@ -266,6 +354,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       await pump(input.sessionId, st);
     }
     emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+    if (st.live) await syncApprovals(input.sessionId, st).catch(() => undefined); // a prompt already waiting shows at once
     if (st.live) st.timer = setInterval(() => void tick(input.sessionId, st), pollMs);
     else finish(input.sessionId, st);
   }
@@ -320,6 +409,9 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         return;
       case "session.prompt":
         await prompt(input);
+        return;
+      case "session.permission":
+        await permission(input);
         return;
       case "session.interrupt": {
         const st = attached.get(input.sessionId);
