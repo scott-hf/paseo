@@ -1,0 +1,6 @@
+{
+  "id": "hf-sdk-runner-provider",
+  "name": "HF sdk-runner",
+  "description": "Follow and steer the fleet's live sdk-runner sessions from Paseo. Attach only: it never starts a session.",
+  "requirements": { "paseo": ">=0.11.0" }
+}

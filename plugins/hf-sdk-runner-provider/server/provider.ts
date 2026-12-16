@@ -1,0 +1,355 @@
+import {
+  negotiateProviderCapabilities,
+  type ProviderConnection,
+  type ProviderEvent,
+  type ProviderInput,
+  type ProviderRegistration,
+  type ProviderSessionSummary,
+} from "@getpaseo/plugin/server/provider";
+import { TranscriptMapper } from "./mapping.js";
+import { RunnerClient, RunnerError, type Fetch, type RunnerRef, type Roster, type SessionRow } from "./runner.js";
+
+// Attach-only Paseo provider over the HF sdk-runner HTTP API (hf-spooler sdk_runner/server.py, DOC-0751).
+//
+// The sdk-runner owns every run. This provider lists live runs of every fleet machine, follows one by polling
+// its transcript, and forwards steer and interrupt. It never calls POST /sessions, never resumes a transcript
+// with `claude --resume` and never stops a run (session.close only stops following), so Paseo is a second
+// front end of a run, never a second writer.
+
+export const PROVIDER_ID = "hf-sdk-runner";
+const SUPPORTED = ["prompt.message", "prompt.steer", "session.list", "session.persistence"] as const;
+const LIVE_CHECK_EVERY = 5; // polls between `GET /sessions/{id}` liveness checks
+
+export interface ProviderDeps {
+  roster: Roster;
+  fetchImpl?: Fetch;
+  pollMs?: number;
+  /** Finished runs listed per machine next to every live one (opened read-only). */
+  finishedPerMachine?: number;
+}
+
+interface Persisted {
+  runnerSessionId: string;
+  runnerUrl?: string;
+  machine?: string;
+}
+
+interface Attached {
+  client: RunnerClient;
+  runnerId: string;
+  mapper: TranscriptMapper;
+  since: number;
+  live: boolean;
+  turnCounter: number;
+  activeTurnId: string | null;
+  pendingTurnId: string | null;
+  timer: ReturnType<typeof setInterval> | null;
+  busy: boolean;
+  ticks: number;
+  down: boolean;
+}
+
+function title(ref: RunnerRef, row: SessionRow): string {
+  const label = [row.work_id, row.todo_id].filter(Boolean).join(" ") || "sdk run";
+  return `${ref.machine} ${label} [${String(row.session_id).slice(0, 8)}]`;
+}
+
+function isLive(row: SessionRow | undefined): boolean {
+  return Boolean(row?.live);
+}
+
+export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistration {
+  return {
+    id: PROVIDER_ID,
+    label: "HF sdk-runner (attach)",
+    description: "Follow and steer live sdk-runner sessions of the fleet. It never starts a session.",
+    async connect(request) {
+      if (!request.versions.includes(1)) throw new Error("hf-sdk-runner needs provider protocol 1");
+      return createConnection(deps, negotiateProviderCapabilities(request.capabilities, SUPPORTED));
+    },
+  };
+}
+
+function createConnection(deps: ProviderDeps, capabilities: readonly string[]): ProviderConnection {
+  const listeners = new Set<(event: ProviderEvent) => void>();
+  const attached = new Map<string, Attached>();
+  const pollMs = deps.pollMs ?? 1000;
+  let closed = false;
+
+  const emit = (event: ProviderEvent) => {
+    if (closed) return;
+    for (const listener of listeners) listener(event);
+  };
+  const fail = (requestId: string, error: unknown) =>
+    emit({ type: "request.failed", requestId, error: { message: String((error as Error)?.message ?? error) } });
+  const notice = (sessionId: string, id: string, severity: "info" | "warning", text: string, dismissed = false) =>
+    emit({ type: "session.notice", sessionId, notice: { id, severity, title: text, dismissed } });
+
+  async function locate(data: Persisted): Promise<RunnerClient> {
+    const make = (ref: RunnerRef) => new RunnerClient(ref, deps.fetchImpl);
+    if (data.runnerUrl) {
+      return make({ machine: data.machine ?? new URL(data.runnerUrl).hostname, url: data.runnerUrl });
+    }
+    const refs = await deps.roster.runners();
+    const named = refs.find((ref) => ref.machine === data.machine);
+    if (named) return make(named);
+    for (const ref of refs) {
+      try {
+        await make(ref).session(data.runnerSessionId);
+        return make(ref);
+      } catch {
+        // not on this runner
+      }
+    }
+    throw new Error(`session ${data.runnerSessionId} is not on any known runner`);
+  }
+
+  async function listSessions(input: Extract<ProviderInput, { type: "sessions" }>): Promise<ProviderSessionSummary[]> {
+    const refs = await deps.roster.runners();
+    const settled = await Promise.allSettled(refs.map((ref) => new RunnerClient(ref, deps.fetchImpl).listSessions()));
+    const finishedCap = deps.finishedPerMachine ?? 5;
+    const rows: Array<{ ref: RunnerRef; row: SessionRow }> = [];
+    settled.forEach((result, index) => {
+      if (result.status !== "fulfilled") return; // an unreachable runner is simply absent
+      const byRecent = [...result.value].sort((a, b) => String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
+      let finished = 0;
+      for (const row of byRecent) {
+        if (isLive(row) || finished++ < finishedCap) rows.push({ ref: refs[index]!, row });
+      }
+    });
+    rows.sort((a, b) => Number(isLive(b.row)) - Number(isLive(a.row)) || String(b.row.updated_at ?? "").localeCompare(String(a.row.updated_at ?? "")));
+    const query = input.query?.toLowerCase();
+    return rows
+      .map(({ ref, row }) => ({
+        persistence: {
+          version: 1,
+          data: { runnerSessionId: row.session_id, runnerUrl: ref.url, machine: ref.machine },
+        },
+        cwd: row.cwd || "/",
+        title: title(ref, row),
+        description: isLive(row) ? `live (${row.status ?? "running"})` : `ended (${row.status ?? "done"})`,
+        ...(typeof row.updated_at === "string" ? { updatedAt: row.updated_at } : {}),
+      }))
+      .filter((summary) => !query || `${summary.title} ${summary.cwd}`.toLowerCase().includes(query))
+      .slice(0, input.limit ?? 50);
+  }
+
+  /** Pull new transcript records and publish them. Turn state follows the records: any record opens a turn,
+   * a ResultMessage ends it. */
+  async function pump(sessionId: string, st: Attached): Promise<void> {
+    const { records, maxSeq } = await st.client.transcript(st.runnerId, st.since);
+    for (const rec of records) {
+      if (rec.seq <= st.since) continue;
+      for (const mapped of st.mapper.map(rec)) {
+        if (mapped.kind === "item") {
+          if (!st.activeTurnId) {
+            st.turnCounter += 1;
+            st.activeTurnId = st.pendingTurnId ?? `turn-${st.turnCounter}`;
+            st.pendingTurnId = null;
+            emit({ type: "session.turn", sessionId, turnId: st.activeTurnId, state: "started" });
+          }
+          emit({ type: "timeline.item", sessionId, item: mapped.item, ...(mapped.timestamp ? { timestamp: mapped.timestamp } : {}) });
+        } else if (st.activeTurnId) {
+          emit({
+            type: "session.turn",
+            sessionId,
+            turnId: st.activeTurnId,
+            state: mapped.failed ? "failed" : "completed",
+            ...(mapped.failed ? { error: { message: `run ended with ${mapped.subtype}` } } : {}),
+            metrics: mapped.metrics,
+          });
+          st.activeTurnId = null;
+        }
+      }
+    }
+    st.since = Math.max(st.since, maxSeq, ...records.map((r) => r.seq));
+  }
+
+  function stopPolling(st: Attached) {
+    if (st.timer) clearInterval(st.timer);
+    st.timer = null;
+  }
+
+  function finish(sessionId: string, st: Attached) {
+    st.live = false;
+    stopPolling(st);
+    if (st.activeTurnId) {
+      emit({ type: "session.turn", sessionId, turnId: st.activeTurnId, state: "canceled" });
+      st.activeTurnId = null;
+    }
+    notice(sessionId, "run-ended", "info", "The run has ended: this session is read-only.");
+  }
+
+  async function tick(sessionId: string, st: Attached): Promise<void> {
+    if (st.busy || closed) return;
+    st.busy = true;
+    try {
+      let ended = false;
+      if (++st.ticks % LIVE_CHECK_EVERY === 0) {
+        const { session } = await st.client.session(st.runnerId);
+        ended = !isLive(session);
+      }
+      await pump(sessionId, st);
+      if (st.down) {
+        st.down = false;
+        notice(sessionId, "runner-down", "info", "Runner reachable again.", true);
+      }
+      if (ended) finish(sessionId, st);
+    } catch (error) {
+      if (error instanceof RunnerError && error.status === 404) {
+        stopPolling(st);
+        notice(sessionId, "run-gone", "warning", "The runner no longer knows this session.");
+      } else if (!st.down) {
+        st.down = true;
+        notice(sessionId, "runner-down", "warning", `Runner unreachable, retrying: ${(error as Error).message}`);
+      }
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  async function open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
+    const data = input.persistence?.data as Persisted | undefined;
+    if (!data?.runnerSessionId) {
+      // A "new agent" in Paseo reaches here without persistence: refuse, never start a run.
+      throw new Error("hf-sdk-runner only attaches to a running sdk-runner session; it cannot start one");
+    }
+    const client = await locate(data);
+    const { session } = await client.session(data.runnerSessionId);
+    const persistence = {
+      version: 1,
+      data: { runnerSessionId: data.runnerSessionId, runnerUrl: client.ref.url, machine: client.ref.machine },
+    };
+    const st: Attached = {
+      client,
+      runnerId: data.runnerSessionId,
+      mapper: new TranscriptMapper(),
+      since: 0,
+      live: isLive(session),
+      turnCounter: 0,
+      activeTurnId: null,
+      pendingTurnId: null,
+      timer: null,
+      busy: false,
+      ticks: 0,
+      down: false,
+    };
+    attached.set(input.sessionId, st);
+    emit({
+      type: "session.opened",
+      requestId: input.requestId,
+      sessionId: input.sessionId,
+      capabilities,
+      restoration: "core",
+      persistence,
+      title: title(client.ref, session),
+      description: st.live ? "live sdk run" : "ended sdk run (read-only)",
+      cwd: session.cwd || input.config.cwd,
+    });
+    if (input.history === "skip") {
+      st.since = (await client.transcript(st.runnerId, 0)).maxSeq; // follow only what comes next
+    } else {
+      await pump(input.sessionId, st);
+    }
+    emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+    if (st.live) st.timer = setInterval(() => void tick(input.sessionId, st), pollMs);
+    else finish(input.sessionId, st);
+  }
+
+  async function prompt(input: Extract<ProviderInput, { type: "session.prompt" }>): Promise<void> {
+    const { clientMessageId } = input.prompt;
+    const reply = (message: string) =>
+      emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId, result: { type: "failed", error: { message } } });
+    const st = attached.get(input.sessionId);
+    if (!st) return reply("session is not attached");
+    if (input.prompt.input.type !== "message") return reply("commands are not supported by an attached run");
+    const text = input.prompt.input.content
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("\n")
+      .trim();
+    if (!text) return reply("only text messages can be sent to an attached run");
+    if (!st.live) return reply("the run has ended: this session is read-only");
+    try {
+      // Both deliveries are a steer: injected mid-turn, queued for the next turn when idle (never a new writer).
+      const { injected } = await st.client.steer(st.runnerId, text);
+      if (injected && st.activeTurnId) {
+        emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId, result: { type: "steer", turnId: st.activeTurnId } });
+      } else {
+        st.pendingTurnId = `turn-${st.turnCounter + 1}`;
+        emit({ type: "session.prompt_result", sessionId: input.sessionId, clientMessageId, result: { type: "turn", turnId: st.pendingTurnId } });
+      }
+    } catch (error) {
+      reply(`steer refused: ${(error as Error).message}`);
+    }
+  }
+
+  async function dispatch(input: ProviderInput): Promise<void> {
+    switch (input.type) {
+      case "catalog":
+        emit({
+          type: "catalog",
+          requestId: input.requestId,
+          catalog: {
+            models: [{ id: "runner", label: "sdk-runner (attached)" }],
+            modes: [{ id: "attach", label: "Attach" }],
+            defaultModel: "runner",
+            defaultMode: "attach",
+          },
+        });
+        return;
+      case "sessions":
+        emit({ type: "sessions", requestId: input.requestId, sessions: await listSessions(input) });
+        return;
+      case "session.open":
+        await open(input);
+        return;
+      case "session.prompt":
+        await prompt(input);
+        return;
+      case "session.interrupt": {
+        const st = attached.get(input.sessionId);
+        if (!st) throw new Error("session is not attached");
+        if (!st.live) throw new Error("the run has ended: nothing to interrupt");
+        await st.client.interrupt(st.runnerId);
+        emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+      case "session.close": {
+        // Stops following only: the run itself is never stopped from Paseo.
+        const st = attached.get(input.sessionId);
+        if (st) stopPolling(st);
+        attached.delete(input.sessionId);
+        emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+      default:
+        if ("requestId" in input) emit({ type: "request.completed", requestId: input.requestId });
+    }
+  }
+
+  return {
+    version: 1,
+    capabilities,
+    async send(input) {
+      if (closed) throw new Error("hf-sdk-runner connection is closed");
+      queueMicrotask(() => {
+        dispatch(input).catch((error) => {
+          if ("requestId" in input) fail(input.requestId, error);
+          else if ("sessionId" in input) {
+            emit({ type: "session.runtime_failed", sessionId: (input as { sessionId: string }).sessionId, error: { message: String((error as Error).message ?? error) } });
+          }
+        });
+      });
+    },
+    onEvent(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async close() {
+      closed = true;
+      for (const st of attached.values()) stopPolling(st);
+      attached.clear();
+      listeners.clear();
+    },
+  };
+}

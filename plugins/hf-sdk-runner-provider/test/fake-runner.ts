@@ -1,0 +1,110 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+
+// An in-process fake of the sdk-runner HTTP API (sdk_runner/server.py): the routes the provider uses, an
+// ephemeral port per instance, and a log of every request so a test can prove what was (not) called.
+
+export interface FakeSession {
+  session_id: string;
+  live: boolean;
+  status?: string;
+  cwd?: string;
+  work_id?: string;
+  todo_id?: string;
+  updated_at?: string;
+  records: Array<{ seq: number; py_type: string; raw: Record<string, unknown>; ts?: string }>;
+}
+
+export interface FakeRequest {
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  body: any;
+}
+
+export class FakeRunner {
+  readonly sessions = new Map<string, FakeSession>();
+  readonly requests: FakeRequest[] = [];
+  /** Forced reply for a route suffix, e.g. `{ steer: { status: 409, message: "not accepting" } }`. */
+  readonly forced = new Map<string, { status: number; message: string }>();
+  steerInjected = true;
+  url = "";
+  private server: Server | null = null;
+
+  async start(): Promise<this> {
+    this.server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => this.handle(req.method ?? "GET", req.url ?? "/", Buffer.concat(chunks).toString(), res));
+    });
+    await new Promise<void>((resolve) => this.server!.listen(0, "127.0.0.1", resolve));
+    this.url = `http://127.0.0.1:${(this.server!.address() as AddressInfo).port}`;
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    await new Promise<void>((resolve) => (this.server ? this.server.close(() => resolve()) : resolve()));
+    this.server = null;
+  }
+
+  add(session: Partial<FakeSession> & { session_id: string }): FakeSession {
+    const full: FakeSession = { live: true, records: [], status: "running", ...session };
+    this.sessions.set(full.session_id, full);
+    return full;
+  }
+
+  append(id: string, py_type: string, raw: Record<string, unknown>): number {
+    const session = this.sessions.get(id)!;
+    const seq = (session.records.at(-1)?.seq ?? 0) + 1;
+    session.records.push({ seq, py_type, raw, ts: "2026-12-16T00:00:00Z" });
+    return seq;
+  }
+
+  calls(method: string, suffix: string): FakeRequest[] {
+    return this.requests.filter((r) => r.method === method && r.path.endsWith(suffix));
+  }
+
+  private row(s: FakeSession) {
+    const { records: _records, ...row } = s;
+    return row;
+  }
+
+  private handle(method: string, rawUrl: string, bodyText: string, res: import("node:http").ServerResponse) {
+    const url = new URL(rawUrl, "http://fake");
+    let body: any = {};
+    try {
+      body = bodyText ? JSON.parse(bodyText) : {};
+    } catch {
+      body = {};
+    }
+    const request: FakeRequest = { method, path: url.pathname, query: Object.fromEntries(url.searchParams), body };
+    this.requests.push(request);
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
+    const parts = url.pathname.split("/").filter(Boolean);
+    const forced = this.forced.get(parts[2] ?? "");
+    if (forced) return send(forced.status, { ok: false, message: forced.message });
+    if (method === "GET" && url.pathname === "/sessions") {
+      return send(200, { ok: true, sessions: [...this.sessions.values()].map((s) => this.row(s)) });
+    }
+    const session = parts[0] === "sessions" ? this.sessions.get(parts[1] ?? "") : undefined;
+    if (parts[0] !== "sessions" || !session) return send(404, { ok: false, message: `unknown ${url.pathname}` });
+    if (method === "GET" && parts.length === 2) return send(200, { ok: true, session: this.row(session) });
+    if (method === "GET" && parts[2] === "transcript") {
+      const since = Number(request.query.since_seq ?? 0);
+      const records = session.records.filter((r) => r.seq > since);
+      return send(200, { ok: true, records, max_seq: session.records.at(-1)?.seq ?? 0 });
+    }
+    if (method === "POST" && parts[2] === "steer") {
+      if (!String(body.text ?? "").trim()) return send(400, { ok: false, message: "text is required" });
+      if (!session.live) return send(409, { ok: false, message: "session not live" });
+      return send(200, { ok: true, injected: this.steerInjected });
+    }
+    if (method === "POST" && parts[2] === "interrupt") {
+      return session.live ? send(200, { ok: true }) : send(409, { ok: false, message: "session not live" });
+    }
+    return send(404, { ok: false, message: "no such route" });
+  }
+}

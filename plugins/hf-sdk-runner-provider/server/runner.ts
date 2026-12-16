@@ -1,0 +1,192 @@
+// HTTP client for the HF sdk-runner (hf-spooler sdk_runner/server.py) and the fleet roster that says where
+// the runners are. Attach only: this file has no call that starts a session (POST /sessions) on purpose, so a
+// Paseo front end can never become a second writer of a run.
+
+export type Fetch = typeof fetch;
+
+export interface RunnerRef {
+  machine: string;
+  url: string;
+}
+
+/** `status` is the HTTP status, or 0 when the runner could not be reached. */
+export class RunnerError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "RunnerError";
+  }
+}
+
+export interface TranscriptRecord {
+  seq: number;
+  ts?: string;
+  py_type: string;
+  raw?: Record<string, any>;
+}
+
+export interface SessionRow {
+  session_id: string;
+  status?: string;
+  live?: boolean;
+  cwd?: string;
+  work_id?: string;
+  todo_id?: string;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: unknown;
+}
+
+export class RunnerClient {
+  constructor(
+    readonly ref: RunnerRef,
+    private readonly fetchImpl: Fetch = fetch,
+    private readonly timeoutMs = 10_000,
+  ) {}
+
+  private async call(method: "GET" | "POST", path: string, body?: unknown): Promise<any> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.ref.url}${path}`, {
+        method,
+        headers: body === undefined ? undefined : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      throw new RunnerError(
+        `runner ${this.ref.machine} unreachable: ${(error as Error).message ?? error}`,
+        0,
+      );
+    }
+    const parsed = await res.json().catch(() => ({}));
+    const payload = parsed && typeof parsed === "object" ? (parsed as any) : {};
+    if (!res.ok || payload.ok === false) {
+      throw new RunnerError(
+        String(payload.message ?? `HTTP ${res.status} from ${this.ref.machine}`),
+        res.status,
+      );
+    }
+    return payload;
+  }
+
+  async listSessions(): Promise<SessionRow[]> {
+    const body = await this.call("GET", "/sessions");
+    return Array.isArray(body.sessions) ? body.sessions : [];
+  }
+
+  async session(id: string): Promise<{ session: SessionRow }> {
+    return this.call("GET", `/sessions/${encodeURIComponent(id)}`);
+  }
+
+  /** `limit=0` is the whole file; without it the runner returns a capped tail, not records from seq 0. */
+  async transcript(
+    id: string,
+    sinceSeq: number,
+  ): Promise<{ records: TranscriptRecord[]; maxSeq: number }> {
+    const body = await this.call(
+      "GET",
+      `/sessions/${encodeURIComponent(id)}/transcript?since_seq=${sinceSeq}&limit=0`,
+    );
+    return {
+      records: Array.isArray(body.records) ? body.records : [],
+      maxSeq: Number(body.max_seq ?? sinceSeq),
+    };
+  }
+
+  async steer(id: string, text: string): Promise<{ injected: boolean }> {
+    const body = await this.call("POST", `/sessions/${encodeURIComponent(id)}/steer`, { text });
+    return { injected: Boolean(body.injected) };
+  }
+
+  async interrupt(id: string): Promise<void> {
+    await this.call("POST", `/sessions/${encodeURIComponent(id)}/interrupt`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- roster
+
+export const DEFAULT_RUNNER_PORT = 8796;
+const LOCAL_FALLBACK: RunnerRef = { machine: "local", url: `http://127.0.0.1:${DEFAULT_RUNNER_PORT}` };
+
+export interface RosterOptions {
+  /** `name=url,name=url` (or bare urls): an explicit runner list that skips the dashboard. */
+  explicit?: string;
+  /** The fleet dashboard (hub) base URL; its `/api/machines` is the machine roster. */
+  dashboardUrl?: string;
+  runnerPort?: number;
+  fetchImpl?: Fetch;
+  ttlMs?: number;
+  now?: () => number;
+}
+
+export function rosterOptionsFromEnv(env: Record<string, string | undefined>): RosterOptions {
+  const port = Number(env.HF_SDK_RUNNER_PORT);
+  return {
+    explicit: env.HF_SDK_RUNNER_URLS,
+    dashboardUrl: env.HF_FLEET_DASHBOARD_URL,
+    runnerPort: Number.isInteger(port) && port > 0 ? port : DEFAULT_RUNNER_PORT,
+  };
+}
+
+export function parseExplicitRunners(text: string): RunnerRef[] {
+  const out: RunnerRef[] = [];
+  for (const part of text.split(/[\s,]+/).filter(Boolean)) {
+    const eq = part.indexOf("=");
+    const hasName = eq > 0 && !part.slice(0, eq).includes("/") && !part.slice(0, eq).includes(":");
+    const url = (hasName ? part.slice(eq + 1) : part).replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(url)) continue;
+    out.push({ machine: hasName ? part.slice(0, eq) : new URL(url).hostname, url });
+  }
+  return out;
+}
+
+/** Where the runners are: explicit list, else the hub's machine roster, else the local runner. Cached. */
+export class Roster {
+  private cache: { at: number; refs: RunnerRef[] } | null = null;
+
+  constructor(private readonly options: RosterOptions = {}) {}
+
+  async runners(): Promise<RunnerRef[]> {
+    const now = (this.options.now ?? Date.now)();
+    const ttl = this.options.ttlMs ?? 60_000;
+    if (this.cache && now - this.cache.at < ttl) return this.cache.refs;
+    const refs = await this.load();
+    this.cache = { at: now, refs };
+    return refs;
+  }
+
+  private async load(): Promise<RunnerRef[]> {
+    const { explicit, dashboardUrl } = this.options;
+    if (explicit?.trim()) {
+      const refs = parseExplicitRunners(explicit);
+      if (refs.length > 0) return refs;
+    }
+    if (dashboardUrl?.trim()) {
+      try {
+        const res = await (this.options.fetchImpl ?? fetch)(
+          `${dashboardUrl.replace(/\/+$/, "")}/api/machines`,
+          { signal: AbortSignal.timeout(15_000) },
+        );
+        const body: any = await res.json();
+        const port = this.options.runnerPort ?? DEFAULT_RUNNER_PORT;
+        const seen = new Set<string>();
+        const refs: RunnerRef[] = [];
+        for (const row of Array.isArray(body?.rows) ? body.rows : []) {
+          const host = String(row?.host ?? "").trim();
+          const machine = String(row?.machine ?? host).trim();
+          if (!host || seen.has(host)) continue;
+          seen.add(host);
+          refs.push({ machine, url: `http://${host}:${port}` });
+        }
+        if (refs.length > 0) return refs;
+      } catch {
+        // dashboard down: keep the last roster if there is one, else the local runner
+        if (this.cache) return this.cache.refs;
+      }
+    }
+    return [LOCAL_FALLBACK];
+  }
+}

@@ -1,0 +1,259 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { afterEach, expect, test } from "vitest";
+import {
+  PROVIDER_CAPABILITIES,
+  ProviderEventSchema,
+  type ProviderConnection,
+  type ProviderEvent,
+  type ProviderInput,
+} from "@getpaseo/plugin/server/provider";
+import contribute from "../index.server.js";
+import { createHfSdkRunnerProvider } from "../server/provider.js";
+import { Roster, parseExplicitRunners } from "../server/runner.js";
+import { FakeRunner } from "./fake-runner.js";
+
+const runners: FakeRunner[] = [];
+const connections: ProviderConnection[] = [];
+afterEach(async () => {
+  await Promise.all(connections.splice(0).map((c) => c.close()));
+  await Promise.all(runners.splice(0).map((r) => r.stop()));
+});
+
+async function fakeRunner(): Promise<FakeRunner> {
+  const runner = await new FakeRunner().start();
+  runners.push(runner);
+  return runner;
+}
+
+const CONFIG = { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: false } as const;
+const text = (t: string) => ({ type: "text" as const, text: t });
+
+async function harness(refs: Array<{ machine: string; url: string }>) {
+  const roster = new Roster({ explicit: refs.map((r) => `${r.machine}=${r.url}`).join(",") });
+  const provider = createHfSdkRunnerProvider({ roster, pollMs: 15 });
+  const connection = await provider.connect({ versions: [1], capabilities: PROVIDER_CAPABILITIES });
+  connections.push(connection);
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(ProviderEventSchema.parse(event)));
+  const waitFor = async (predicate: (e: ProviderEvent) => boolean, timeoutMs = 3000): Promise<ProviderEvent> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const found = events.find(predicate);
+      if (found) return found;
+      await delay(5);
+    }
+    throw new Error(`event not seen: ${JSON.stringify(events.map((e) => e.type))}`);
+  };
+  const send = (input: ProviderInput) => connection.send(input);
+  return { connection, events, waitFor, send };
+}
+
+function seed(runner: FakeRunner, id = "sess-1", extra: Record<string, unknown> = {}) {
+  runner.add({ session_id: id, work_id: "WI-1", todo_id: "t1", cwd: "/repo", updated_at: "2026-12-16T00:00:00Z", ...extra });
+  runner.append(id, "UserMessage", { content: [{ text: "do the thing" }] });
+  runner.append(id, "AssistantMessage", {
+    content: [
+      { thinking: "", signature: "x" },
+      { text: "on it" },
+      { id: "toolu_1", name: "Bash", input: { command: "ls" } },
+    ],
+  });
+  runner.append(id, "UserMessage", { content: [{ tool_use_id: "toolu_1", content: "a.txt", is_error: false }] });
+  runner.append(id, "TaskProgressMessage", { subtype: "task_progress" });
+}
+
+function openInput(id: string, runner: FakeRunner, machine = "m1", history: "replay" | "skip" = "replay"): ProviderInput {
+  return {
+    type: "session.open",
+    requestId: "open-1",
+    sessionId: "paseo-1",
+    config: CONFIG,
+    persistence: { version: 1, data: { runnerSessionId: id, runnerUrl: runner.url, machine } },
+    history,
+  };
+}
+
+test("lists live sessions merged across machines, finished ones after them, an unreachable runner absent", async () => {
+  const a = await fakeRunner();
+  const b = await fakeRunner();
+  a.add({ session_id: "live-a", live: true, work_id: "WI-1", updated_at: "2026-12-16T00:00:01Z", cwd: "/a" });
+  a.add({ session_id: "done-a", live: false, status: "ended", updated_at: "2026-12-16T00:00:09Z", cwd: "/a" });
+  b.add({ session_id: "live-b", live: true, work_id: "WI-2", updated_at: "2026-12-16T00:00:02Z", cwd: "/b" });
+  const h = await harness([
+    { machine: "alpha", url: a.url },
+    { machine: "beta", url: b.url },
+    { machine: "dead", url: "http://127.0.0.1:1" },
+  ]);
+  await h.send({ type: "sessions", requestId: "list-1" });
+  const reply = (await h.waitFor((e) => e.type === "sessions")) as Extract<ProviderEvent, { type: "sessions" }>;
+  const ids = reply.sessions.map((s) => (s.persistence.data as any).runnerSessionId);
+  expect(ids).toEqual(["live-b", "live-a", "done-a"]);
+  expect(reply.sessions[0]!.title).toContain("beta WI-2");
+  expect(reply.sessions[0]!.persistence.data).toMatchObject({ machine: "beta", runnerUrl: b.url });
+  expect(reply.sessions[2]!.description).toContain("ended");
+});
+
+test("open replays the whole transcript as timeline items and follows new records", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  const items = h.events.filter((e) => e.type === "timeline.item").map((e) => (e as any).item);
+  expect(items.map((i) => i.type)).toEqual(["user_message", "assistant_message", "tool_call", "tool_call"]);
+  expect(items[0]).toMatchObject({ text: "do the thing" });
+  // the running tool call is completed in place: same id, status completed, output attached
+  expect(items[2]).toMatchObject({ id: "call-toolu_1", status: "running" });
+  expect(items[3]).toMatchObject({ id: "call-toolu_1", status: "completed", detail: { type: "shell", command: "ls", output: "a.txt" } });
+  expect(runner.calls("GET", "/transcript")[0]!.query).toMatchObject({ since_seq: "0", limit: "0" });
+
+  const seq = runner.append("sess-1", "AssistantMessage", { content: [{ text: "all done" }] });
+  runner.append("sess-1", "ResultMessage", { subtype: "success", num_turns: 2, total_cost_usd: 1.5, is_error: false });
+  await h.waitFor((e) => e.type === "timeline.item" && (e as any).item.text === "all done");
+  const turn = await h.waitFor((e) => e.type === "session.turn" && e.state === "completed");
+  expect((turn as any).metrics).toEqual([{ label: "Turns", value: "2" }, { label: "Cost", value: "$1.50" }]);
+  await delay(60);
+  const later = runner.calls("GET", "/transcript").at(-1)!;
+  expect(Number(later.query.since_seq)).toBeGreaterThanOrEqual(seq);
+});
+
+test("a steer goes to the runner: injected mid-turn, queued when idle, runner refusal reported", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  const prompt = (id: string) =>
+    h.send({ type: "session.prompt", sessionId: "paseo-1", prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [text("go left")] } } });
+  const result = (id: string) =>
+    h.waitFor((e) => e.type === "session.prompt_result" && e.clientMessageId === id) as Promise<Extract<ProviderEvent, { type: "session.prompt_result" }>>;
+
+  await prompt("m1"); // seeded transcript has no ResultMessage: a turn is active -> injected
+  expect((await result("m1")).result).toMatchObject({ type: "steer" });
+  expect(runner.calls("POST", "/steer")[0]!.body).toEqual({ text: "go left" });
+
+  runner.steerInjected = false;
+  runner.append("sess-1", "ResultMessage", { subtype: "success", num_turns: 1, is_error: false });
+  await h.waitFor((e) => e.type === "session.turn" && e.state === "completed");
+  await prompt("m2");
+  expect((await result("m2")).result).toMatchObject({ type: "turn", turnId: "turn-2" });
+
+  runner.forced.set("steer", { status: 409, message: "session not accepting input" });
+  await prompt("m3");
+  const refused = await result("m3");
+  expect(refused.result).toMatchObject({ type: "failed" });
+  expect((refused.result as any).error.message).toContain("session not accepting input");
+});
+
+test("interrupt posts to the runner and a runner refusal fails the request", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  await h.send({ type: "session.interrupt", requestId: "int-1", sessionId: "paseo-1" });
+  await h.waitFor((e) => e.type === "request.completed" && e.requestId === "int-1");
+  expect(runner.calls("POST", "/interrupt")).toHaveLength(1);
+
+  runner.forced.set("interrupt", { status: 409, message: "nothing running" });
+  await h.send({ type: "session.interrupt", requestId: "int-2", sessionId: "paseo-1" });
+  const failed = (await h.waitFor((e) => e.type === "request.failed" && e.requestId === "int-2")) as any;
+  expect(failed.error.message).toContain("nothing running");
+});
+
+test("a finished session opens read-only: transcript shown, steer refused without calling the runner", async () => {
+  const runner = await fakeRunner();
+  seed(runner, "old-1", { live: false, status: "ended" });
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("old-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  await h.waitFor((e) => e.type === "session.notice" && e.notice.id === "run-ended");
+  expect(h.events.some((e) => e.type === "timeline.item")).toBe(true);
+  await h.send({ type: "session.prompt", sessionId: "paseo-1", prompt: { clientMessageId: "x", delivery: "auto", input: { type: "message", content: [text("hi")] } } });
+  const refused = (await h.waitFor((e) => e.type === "session.prompt_result")) as any;
+  expect(refused.result.type).toBe("failed");
+  expect(runner.calls("POST", "/steer")).toHaveLength(0);
+  await h.send({ type: "session.interrupt", requestId: "int-1", sessionId: "paseo-1" });
+  await h.waitFor((e) => e.type === "request.failed" && e.requestId === "int-1");
+  expect(runner.calls("POST", "/interrupt")).toHaveLength(0);
+});
+
+test("a run that ends while followed turns read-only and cancels the active turn", async () => {
+  const runner = await fakeRunner();
+  const session = seed(runner) ?? runner.sessions.get("sess-1")!;
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  runner.sessions.get("sess-1")!.live = false;
+  void session;
+  await h.waitFor((e) => e.type === "session.notice" && e.notice.id === "run-ended", 4000);
+  expect(h.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
+});
+
+test("attach only: opening without persistence fails, and no session is ever started or stopped", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send({ type: "session.open", requestId: "new-1", sessionId: "paseo-2", config: CONFIG, history: "skip" });
+  const failed = (await h.waitFor((e) => e.type === "request.failed" && e.requestId === "new-1")) as any;
+  expect(failed.error.message).toContain("cannot start one");
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  await h.send({ type: "session.close", requestId: "close-1", sessionId: "paseo-1" });
+  await h.waitFor((e) => e.type === "request.completed" && e.requestId === "close-1");
+  expect(runner.requests.filter((r) => r.method === "POST" && !/\/(steer|interrupt)$/.test(r.path))).toEqual([]);
+  expect(runner.calls("POST", "/stop")).toHaveLength(0);
+});
+
+test("a runner that goes down raises a notice, a transcript 404 stops following", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  runner.forced.set("transcript", { status: 0 + 500, message: "boom" });
+  await h.waitFor((e) => e.type === "session.notice" && e.notice.id === "runner-down" && e.notice.severity === "warning");
+  runner.forced.set("transcript", { status: 404, message: "unknown session" });
+  await h.waitFor((e) => e.type === "session.notice" && e.notice.id === "run-gone");
+});
+
+test("a subagent record is marked and the tool_result of an error fails its call", async () => {
+  const runner = await fakeRunner();
+  runner.add({ session_id: "sess-1", cwd: "/repo" });
+  runner.append("sess-1", "AssistantMessage", { parent_tool_use_id: "toolu_p", content: [{ text: "child thinking" }, { id: "t9", name: "Read", input: { file_path: "/x" } }] });
+  runner.append("sess-1", "UserMessage", { content: [{ tool_use_id: "t9", content: [{ text: "no such file" }], is_error: true }] });
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  const items = h.events.filter((e) => e.type === "timeline.item").map((e) => (e as any).item);
+  expect(items[0].text).toBe("[subagent] child thinking");
+  expect(items.at(-1)).toMatchObject({ status: "failed", error: "no such file", detail: { type: "read", filePath: "/x" } });
+});
+
+test("roster: explicit list, dashboard /api/machines, cache, fallback to the local runner", async () => {
+  expect(parseExplicitRunners("a=http://h1:8796, http://h2:8796/ junk")).toEqual([
+    { machine: "a", url: "http://h1:8796" },
+    { machine: "h2", url: "http://h2:8796" },
+  ]);
+  let hits = 0;
+  const fetchImpl = (async (url: string) => {
+    hits += 1;
+    expect(url).toBe("http://hub:8789/api/machines");
+    return new Response(JSON.stringify({ rows: [{ machine: "one", host: "10.0.0.1" }, { machine: "dup", host: "10.0.0.1" }, { machine: "two", host: "10.0.0.2" }] }));
+  }) as unknown as typeof fetch;
+  const roster = new Roster({ dashboardUrl: "http://hub:8789/", fetchImpl, runnerPort: 8796 });
+  expect(await roster.runners()).toEqual([
+    { machine: "one", url: "http://10.0.0.1:8796" },
+    { machine: "two", url: "http://10.0.0.2:8796" },
+  ]);
+  await roster.runners();
+  expect(hits).toBe(1);
+  const down = new Roster({ dashboardUrl: "http://hub:8789", fetchImpl: (async () => { throw new Error("down"); }) as unknown as typeof fetch });
+  expect(await down.runners()).toEqual([{ machine: "local", url: "http://127.0.0.1:8796" }]);
+});
+
+test("the plugin registers one provider", () => {
+  const registered: string[] = [];
+  contribute({ registerProvider: (reg: any) => void registered.push(reg.id) } as any);
+  expect(registered).toEqual(["hf-sdk-runner"]);
+});

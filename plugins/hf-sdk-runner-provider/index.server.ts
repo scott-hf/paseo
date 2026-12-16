@@ -1,0 +1,14 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createHfSdkRunnerProvider } from "./server/provider.js";
+import { Roster, rosterOptionsFromEnv } from "./server/runner.js";
+
+// Runner locations (daemon environment):
+//   HF_SDK_RUNNER_URLS         explicit list, `name=http://host:8796,name2=http://host2:8796` (wins)
+//   HF_FLEET_DASHBOARD_URL     the fleet hub dashboard; its /api/machines is the roster, runner = http://<host>:8796
+//   HF_SDK_RUNNER_PORT         runner port for roster hosts (default 8796)
+// With none of them set the plugin attaches to the runner on this machine (http://127.0.0.1:8796).
+export default function contribute(server: Pick<PluginServerContext, "registerProvider">) {
+  const roster = new Roster(rosterOptionsFromEnv(process.env));
+  server.registerProvider(createHfSdkRunnerProvider({ roster }));
+  return () => {};
+}
