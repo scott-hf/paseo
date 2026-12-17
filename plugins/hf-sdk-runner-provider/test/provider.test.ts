@@ -41,6 +41,7 @@ async function harness(
     roster,
     pollMs: 15,
     restartGraceMs: () => 0,
+    profiles: async () => ({ default: "bare", names: ["bare", "hf-core", "full"] }),
     machine: "m1",
     ...(items ? { items, localModels: new DashboardLocalModels(refs[0]!.url) } : {}),
     ...(dirExists ? { dirExists } : {}),
@@ -583,4 +584,20 @@ test("the runner row's context numbers reach Paseo as session.usage (local-model
   await h.send(openInput("ctx-1", runner));
   const usage = (await h.waitFor((e) => e.type === "session.usage")) as any;
   expect(usage.usage).toMatchObject({ contextWindowUsedTokens: 57136, contextWindowMaxTokens: 100000, inputTokens: 57136, outputTokens: 246 });
+});
+
+test("new agent: the chosen mode is the sdk-runner tool profile, sent as tool_profile; the catalog lists the settings profiles", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send({ type: "catalog", requestId: "cat-1" } as any);
+  const cat = (await h.waitFor((e) => e.type === "catalog")) as any;
+  expect(cat.catalog.modes.map((m: any) => m.id)).toEqual(["bare", "hf-core", "full"]);
+  expect(cat.catalog.defaultMode).toBe("bare");
+  const open = newAgent(KEEP_MODEL) as any;
+  open.config.mode = "hf-core";
+  await h.send(open);
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("hello"));
+  await h.waitFor((e) => e.type === "session.prompt_result" && e.sessionId === "paseo-2");
+  expect((runner.calls("POST", "/sessions")[0]!.body as any).tool_profile).toBe("hf-core");
 });

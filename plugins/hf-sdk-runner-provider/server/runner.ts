@@ -89,6 +89,7 @@ export class RunnerClient {
       prompt: request.prompt,
       ...(request.cwd ? { cwd: request.cwd } : {}),
       ...(request.model ? { model: request.model } : {}),
+      ...(request.toolProfile ? { tool_profile: request.toolProfile } : {}),
       ...(request.launchId ? { launch_id: request.launchId } : {}),
     });
     const sessionId = String(body.session_id ?? "");
@@ -160,6 +161,8 @@ export interface StartRequest {
   prompt: string;
   cwd?: string;
   model?: string;
+  /** sdk-runner tool profile (hf-settings sdk_runner.tool_profiles); omitted = the runner decides. */
+  toolProfile?: string;
   launchId?: string;
 }
 

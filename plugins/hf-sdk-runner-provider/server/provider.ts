@@ -84,6 +84,8 @@ export interface ProviderDeps {
   dirExists?: (path: string) => boolean;
   /** Creates the work item of a new run (default: the dashboard's `POST /api/items/new`). */
   items?: ItemCreator;
+  /** Tool profiles (default: hf-settings `sdk_runner.tool_profiles`). */
+  profiles?: () => Promise<ProfileInfo>;
   /** Whether a model is local: a local-model run is an ad hoc chat with NO work item (default: the dashboard's `silence.is_local_model`). */
   localModels?: LocalModelCheck;
   /** The runner a new run starts on (default: the first roster entry, the local runner on a fleet daemon). */
@@ -116,10 +118,42 @@ function dashboardGrace(baseUrl: string, fetchImpl: Fetch = fetch): () => Promis
   };
 }
 
+const PROFILES_SETTING = "sdk_runner.tool_profiles";
+const FALLBACK_PROFILES: ProfileInfo = { default: "attach", names: ["attach"] };
+
+/** The sdk-runner tool profiles: names from hf-settings `sdk_runner.tool_profiles` (the row sdk_host reads), cached a minute. */
+export interface ProfileInfo {
+  default: string;
+  names: string[];
+}
+
+export function dashboardProfiles(baseUrl: string, fetchImpl: Fetch = fetch): () => Promise<ProfileInfo> {
+  let value: ProfileInfo = FALLBACK_PROFILES;
+  let readAt = 0;
+  return async () => {
+    if (Date.now() - readAt < 60_000) return value;
+    readAt = Date.now();
+    try {
+      const res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/settings/${PROFILES_SETTING}`, { signal: AbortSignal.timeout(3000) });
+      const body: any = await res.json().catch(() => ({}));
+      const names = Object.keys(body?.value?.profiles ?? {});
+      if (res.ok && names.length) {
+        const d = String(body.value.default ?? "");
+        value = { default: names.includes(d) ? d : names[0], names };
+      }
+    } catch {
+      /* keep the last value */
+    }
+    return value;
+  };
+}
+
 /** A Paseo "new agent" whose run starts with its first message. */
 interface Pending {
   cwd: string;
   model: string | null;
+  /** The chosen tool profile (the Paseo mode); null = the runner's own default. */
+  profile: string | null;
   starting: boolean;
 }
 
@@ -260,16 +294,21 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const dirExists = deps.dirExists ?? realDirExists;
   const localModels = deps.localModels ?? new DashboardLocalModels(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl);
   const models: readonly ProviderModel[] = [KEEP, ...(deps.models ?? DEFAULT_MODELS)];
+  const readProfiles = deps.profiles ?? dashboardProfiles(process.env.HF_DASHBOARD_URL || DEFAULT_DASHBOARD_URL, deps.fetchImpl);
+  let profileInfo: ProfileInfo = FALLBACK_PROFILES;
+  const refreshProfiles = async () => {
+    profileInfo = await readProfiles().catch(() => profileInfo);
+  };
   let closed = false;
 
   /** Catalog models plus the run's own model when it is not listed, so the picker always shows the real one. */
-  function configState(current: string | null | undefined): ProviderConfigState {
+  function configState(current: string | null | undefined, profile?: string | null): ProviderConfigState {
     const known = !current || models.some((m) => m.id === current);
     return {
       model: current || KEEP_MODEL,
       models: known ? models : [...models, { id: current!, label: current! }],
-      modes: [{ id: "attach", label: "Attach" }],
-      mode: "attach",
+      modes: profileInfo.names.map((id) => ({ id, label: id })),
+      mode: profile && profileInfo.names.includes(profile) ? profile : profileInfo.default,
       thinkingOptions: [],
     };
   }
@@ -505,9 +544,11 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   }
 
   /** A "new agent": no run yet. It opens empty; its first message starts the run (`startRun`). */
-  function openNew(input: Extract<ProviderInput, { type: "session.open" }>): void {
+  async function openNew(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
     const model = input.config.model && input.config.model !== KEEP_MODEL ? input.config.model : null;
-    pending.set(input.sessionId, { cwd: input.config.cwd, model, starting: false });
+    await refreshProfiles();
+    const profile = input.config.mode && profileInfo.names.includes(input.config.mode) ? input.config.mode : null;
+    pending.set(input.sessionId, { cwd: input.config.cwd, model, profile, starting: false });
     emit({
       type: "session.opened",
       requestId: input.requestId,
@@ -519,7 +560,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       cwd: localCwd(input.config.cwd, dirExists),
     });
     emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
-    emit({ type: "session.config", sessionId: input.sessionId, config: configState(model) });
+    emit({ type: "session.config", sessionId: input.sessionId, config: configState(model, profile) });
   }
 
   /** First message of a new agent: ad hoc work item, POST /sessions with the picker's model, then follow the run. */
@@ -540,6 +581,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         prompt: text,
         cwd: pend.cwd,
         ...(pend.model ? { model: pend.model } : {}),
+        ...(pend.profile && pend.profile !== "attach" ? { toolProfile: pend.profile } : {}),
         launchId: `paseo-${sessionId}`,
       });
       const { session } = await client.session(runnerId);
@@ -556,7 +598,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       });
       emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId: "turn-1" } });
       notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, ${workId ? `tracked on ${workId}` : "no work item (local model chat)"}.`);
-      emit({ type: "session.config", sessionId, config: configState(st.model) });
+      emit({ type: "session.config", sessionId, config: configState(st.model, pend.profile) });
       st.timer = setInterval(() => void tick(sessionId, st), pollMs);
     } catch (error) {
       pend.starting = false;
@@ -631,14 +673,15 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   async function dispatch(input: ProviderInput): Promise<void> {
     switch (input.type) {
       case "catalog":
+        await refreshProfiles();
         emit({
           type: "catalog",
           requestId: input.requestId,
           catalog: {
             models: [...models],
-            modes: [{ id: "attach", label: "Attach" }],
+            modes: profileInfo.names.map((id) => ({ id, label: id })),
             defaultModel: KEEP_MODEL,
-            defaultMode: "attach",
+            defaultMode: profileInfo.default,
           },
         });
         return;
@@ -666,14 +709,19 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         const st = attached.get(input.sessionId);
         const pend = pending.get(input.sessionId);
         if (!st && !pend) throw new Error("session is not attached");
-        const { model } = input.changes;
-        if (input.changes.mode || input.changes.thinkingOption || input.changes.providerOptions) {
-          throw new Error("an attached run only takes a model change");
+        const { model, mode } = input.changes;
+        if ((mode && st) || input.changes.thinkingOption || input.changes.providerOptions) {
+          throw new Error("a started run only takes a model change (its tool profile is fixed at start)");
         }
         if (!st) {
           // before the first message: the model the run will start with
           if (model !== undefined) pend!.model = model && model !== KEEP_MODEL ? model : null;
-          emit({ type: "session.config", sessionId: input.sessionId, config: configState(pend!.model) });
+          if (mode) {
+            await refreshProfiles();
+            if (!profileInfo.names.includes(mode)) throw new Error(`unknown tool profile ${mode}`);
+            pend!.profile = mode;
+          }
+          emit({ type: "session.config", sessionId: input.sessionId, config: configState(pend!.model, pend!.profile) });
           emit({ type: "request.completed", requestId: input.requestId });
           return;
         }
