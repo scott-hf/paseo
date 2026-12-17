@@ -15,7 +15,9 @@ import { TranscriptMapper } from "./mapping.js";
 import { usageFromRow } from "./usage.js";
 import {
   DashboardItems,
+  DashboardLocalModels,
   type ItemCreator,
+  type LocalModelCheck,
   RunnerClient,
   RunnerError,
   type Fetch,
@@ -81,6 +83,8 @@ export interface ProviderDeps {
   dirExists?: (path: string) => boolean;
   /** Creates the work item of a new run (default: the dashboard's `POST /api/items/new`). */
   items?: ItemCreator;
+  /** Whether a model is local: a local-model run is an ad hoc chat with NO work item (default: the dashboard's `silence.is_local_model`). */
+  localModels?: LocalModelCheck;
   /** The runner a new run starts on (default: the first roster entry, the local runner on a fleet daemon). */
   startRunner?: () => Promise<RunnerRef>;
   /** This machine's name, recorded on the new item (default `os.hostname()`). */
@@ -224,6 +228,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     });
   const pollMs = deps.pollMs ?? 1000;
   const dirExists = deps.dirExists ?? realDirExists;
+  const localModels = deps.localModels ?? new DashboardLocalModels(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl);
   const models: readonly ProviderModel[] = [KEEP, ...(deps.models ?? DEFAULT_MODELS)];
   let closed = false;
 
@@ -489,9 +494,12 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     try {
       const ref = await startRunner();
       const client = new RunnerClient(ref, deps.fetchImpl);
-      const { workId } = await items.create({ prompt: text, cwd: pend.cwd, machine: deps.machine ?? hostname() });
+      // Scott 2026-12-17: a local-model run creates no work item unless he names one; the runner stamps it an ad hoc chat.
+      const workId = (await localModels.isLocal(pend.model))
+        ? undefined
+        : (await items.create({ prompt: text, cwd: pend.cwd, machine: deps.machine ?? hostname() })).workId;
       const { sessionId: runnerId } = await client.start({
-        workId,
+        ...(workId ? { workId } : {}),
         prompt: text,
         cwd: pend.cwd,
         ...(pend.model ? { model: pend.model } : {}),
@@ -507,10 +515,10 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       emit({
         type: "session.persistence",
         sessionId,
-        persistence: { version: 1, data: { runnerSessionId: runnerId, runnerUrl: ref.url, machine: ref.machine, workId } },
+        persistence: { version: 1, data: { runnerSessionId: runnerId, runnerUrl: ref.url, machine: ref.machine, ...(workId ? { workId } : {}) } },
       });
       emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId: "turn-1" } });
-      notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, tracked on ${workId}.`);
+      notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, ${workId ? `tracked on ${workId}` : "no work item (local model chat)"}.`);
       emit({ type: "session.config", sessionId, config: configState(st.model) });
       st.timer = setInterval(() => void tick(sessionId, st), pollMs);
     } catch (error) {

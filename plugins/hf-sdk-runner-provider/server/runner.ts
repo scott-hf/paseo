@@ -85,7 +85,7 @@ export class RunnerClient {
    */
   async start(request: StartRequest): Promise<{ sessionId: string; duplicate: boolean }> {
     const body = await this.call("POST", "/sessions", {
-      work_id: request.workId,
+      ...(request.workId ? { work_id: request.workId } : {}), // none: a local-model ad hoc chat (runner accepts it)
       prompt: request.prompt,
       ...(request.cwd ? { cwd: request.cwd } : {}),
       ...(request.model ? { model: request.model } : {}),
@@ -156,7 +156,7 @@ export class RunnerClient {
 }
 
 export interface StartRequest {
-  workId: string;
+  workId?: string;
   prompt: string;
   cwd?: string;
   model?: string;
@@ -249,6 +249,38 @@ export class DashboardItems implements ItemCreator {
       return { message: String(body?.message ?? `HTTP ${res.status}`) };
     }
     return { workId, message: "" };
+  }
+}
+
+/** "Is this model a local one?": a run on a local model is an ad hoc chat and gets no work item (Scott 2026-12-17). */
+export interface LocalModelCheck {
+  isLocal(model: string | null | undefined): Promise<boolean>;
+}
+
+/**
+ * The dashboard's one decision `silence.is_local_model` (`GET /api/silence/local-model`; the `llm.ollama` models plus
+ * the `silence.local_models` prefixes): no private model list here (GS-0.28). A dashboard that cannot answer reads
+ * "not local", so a Claude run keeps its tracked item.
+ */
+export class DashboardLocalModels implements LocalModelCheck {
+  constructor(
+    private readonly baseUrl: string = DEFAULT_DASHBOARD_URL,
+    private readonly fetchImpl: Fetch = fetch,
+    private readonly timeoutMs = 10_000,
+  ) {}
+
+  async isLocal(model: string | null | undefined): Promise<boolean> {
+    if (!model) return false;
+    try {
+      const res = await this.fetchImpl(
+        `${this.baseUrl.replace(/\/+$/, "")}/api/silence/local-model?model=${encodeURIComponent(model)}`,
+        { signal: AbortSignal.timeout(this.timeoutMs) },
+      );
+      const body: any = await res.json().catch(() => ({}));
+      return res.ok && body?.ok !== false && body?.local === true;
+    } catch {
+      return false;
+    }
   }
 }
 

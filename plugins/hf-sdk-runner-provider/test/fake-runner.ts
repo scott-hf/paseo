@@ -105,9 +105,14 @@ export class FakeRunner {
       }
       return send(200, { ok: true, work_id: `WI-9${String(this.calls("POST", "/api/items/new").length).padStart(3, "0")}` });
     }
-    // POST /sessions (sdk_runner/server.py _start): work_id and prompt required; a known launch_id is idempotent.
+    // The dashboard's one local-model decision (silence.is_local_model); the fake treats `qwen*` as local.
+    if (method === "GET" && url.pathname === "/api/silence/local-model") {
+      const model = url.searchParams.get("model") ?? "";
+      return send(200, { ok: true, model, local: model.startsWith("qwen") });
+    }
+    // POST /sessions (sdk_runner/server.py _start): work_id (a local model needs none) and prompt required; a known launch_id is idempotent.
     if (method === "POST" && url.pathname === "/sessions") {
-      if (!body.work_id) return send(400, { ok: false, message: "work_id is required" });
+      if (!body.work_id && !String(body.model ?? "").startsWith("qwen")) return send(400, { ok: false, message: "work_id is required" });
       if (!String(body.prompt ?? "").trim()) return send(400, { ok: false, message: "prompt is required" });
       const known = body.launch_id ? this.launches.get(body.launch_id) : undefined;
       if (known) return send(200, { ok: true, session_id: known, duplicate: true });

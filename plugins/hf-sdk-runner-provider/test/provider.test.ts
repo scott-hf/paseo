@@ -10,7 +10,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import contribute from "../index.server.js";
 import { KEEP_MODEL, type ProviderDeps, STARTING_GRACE_MS, createHfSdkRunnerProvider, isLive } from "../server/provider.js";
-import { DashboardItems, ITEM_TITLE_PREFIX, Roster, parseExplicitRunners } from "../server/runner.js";
+import { DashboardItems, DashboardLocalModels, ITEM_TITLE_PREFIX, Roster, parseExplicitRunners } from "../server/runner.js";
 import { FakeRunner } from "./fake-runner.js";
 
 const runners: FakeRunner[] = [];
@@ -41,7 +41,7 @@ async function harness(
     roster,
     pollMs: 15,
     machine: "m1",
-    ...(items ? { items } : {}),
+    ...(items ? { items, localModels: new DashboardLocalModels(refs[0]!.url) } : {}),
     ...(dirExists ? { dirExists } : {}),
     ...extra,
   });
@@ -235,6 +235,20 @@ const firstMessage = (t: string, id = "m-1"): ProviderInput => ({
   type: "session.prompt",
   sessionId: "paseo-2",
   prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [text(t)] } },
+});
+
+test("new agent on a local model: no work item is created and the run starts with no work_id", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent("qwen3-coder:30b"));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("hello"));
+  const result = (await h.waitFor((e) => e.type === "session.prompt_result" && e.sessionId === "paseo-2")) as any;
+  expect(result.result.type).toBe("turn");
+  expect(runner.calls("POST", "/api/items/new")).toHaveLength(0);
+  const [start] = runner.calls("POST", "/sessions");
+  expect(start!.body).not.toHaveProperty("work_id");
+  expect(start!.body).toMatchObject({ prompt: "hello", model: "qwen3-coder:30b" });
 });
 
 test("new agent: the first message creates an ad hoc item, starts a run with the picker's model, and follows it", async () => {
