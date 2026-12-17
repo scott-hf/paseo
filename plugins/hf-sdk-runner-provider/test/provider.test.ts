@@ -40,6 +40,7 @@ async function harness(
   const provider = createHfSdkRunnerProvider({
     roster,
     pollMs: 15,
+    restartGraceMs: () => 0,
     machine: "m1",
     ...(items ? { items, localModels: new DashboardLocalModels(refs[0]!.url) } : {}),
     ...(dirExists ? { dirExists } : {}),
@@ -355,6 +356,19 @@ test("attach: an imported run is never started or stopped from Paseo", async () 
   await h.waitFor((e) => e.type === "request.completed" && e.requestId === "close-1");
   expect(runner.requests.filter((r) => r.method === "POST" && !/\/(steer|interrupt|model)$/.test(r.path))).toEqual([]);
   expect(runner.calls("POST", "/stop")).toHaveLength(0);
+});
+
+test("a runner down inside the restart grace raises no notice and recovers silently", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const h = await harness([{ machine: "m1", url: runner.url }], undefined, { restartGraceMs: () => 60_000 });
+  await h.send(openInput("sess-1", runner));
+  await h.waitFor((e) => e.type === "session.ready");
+  runner.forced.set("transcript", { status: 500, message: "boom" });
+  await delay(150);
+  runner.forced.delete("transcript");
+  await delay(100);
+  expect(h.events.filter((e) => e.type === "session.notice" && e.notice.id === "runner-down")).toEqual([]);
 });
 
 test("a runner that goes down raises a notice, a transcript 404 stops following", async () => {

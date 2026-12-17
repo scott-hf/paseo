@@ -14,6 +14,7 @@ import { homedir, hostname } from "node:os";
 import { TranscriptMapper } from "./mapping.js";
 import { usageFromRow } from "./usage.js";
 import {
+  DEFAULT_DASHBOARD_URL,
   DashboardItems,
   DashboardLocalModels,
   type ItemCreator,
@@ -89,6 +90,30 @@ export interface ProviderDeps {
   startRunner?: () => Promise<RunnerRef>;
   /** This machine's name, recorded on the new item (default `os.hostname()`). */
   machine?: string;
+  /** How long an unreachable runner is retried quietly before the "Runner unreachable" banner (default: hf-settings `paseo.runner_restart_grace`, else 90 s). */
+  restartGraceMs?: () => Promise<number> | number;
+}
+
+const DEFAULT_RESTART_GRACE_MS = 90_000;
+const GRACE_SETTING = "paseo.runner_restart_grace";
+
+/** The grace read from the dashboard's settings row `{seconds: n}`, cached for a minute; any failure keeps the default. */
+function dashboardGrace(baseUrl: string, fetchImpl: Fetch = fetch): () => Promise<number> {
+  let value = DEFAULT_RESTART_GRACE_MS;
+  let readAt = 0;
+  return async () => {
+    if (Date.now() - readAt < 60_000) return value;
+    readAt = Date.now();
+    try {
+      const res = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/settings/${GRACE_SETTING}`, { signal: AbortSignal.timeout(3000) });
+      const body: any = await res.json().catch(() => ({}));
+      const n = Number(body?.value?.seconds);
+      if (res.ok && Number.isFinite(n) && n >= 0) value = n * 1000;
+    } catch {
+      /* keep the last value */
+    }
+    return value;
+  };
 }
 
 /** A Paseo "new agent" whose run starts with its first message. */
@@ -143,6 +168,8 @@ interface Attached {
   /** The run's model as last read from the runner or set from Paseo. */
   model: string | null;
   down: boolean;
+  /** When the runner first failed to answer in the current outage (null while it answers). */
+  downSince: number | null;
   /** Texts steered from Paseo: Paseo already shows them, so the runner's echo of each is not published again. */
   echo: string[];
   /** Runner approval ids shown to Paseo as an open permission prompt, not yet resolved. */
@@ -218,6 +245,9 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const listeners = new Set<(event: ProviderEvent) => void>();
   const attached = new Map<string, Attached>();
   const pending = new Map<string, Pending>();
+  const restartGraceMs = async () =>
+    deps.restartGraceMs ? deps.restartGraceMs() : (graceReader ??= dashboardGrace(process.env.HF_DASHBOARD_URL || DEFAULT_DASHBOARD_URL, deps.fetchImpl))();
+  let graceReader: (() => Promise<number>) | undefined;
   const items = deps.items ?? new DashboardItems(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl, undefined, process.env.HF_ADHOC_PROJECT || undefined);
   const startRunner =
     deps.startRunner ??
@@ -426,6 +456,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         if (st.usagePolls > 0) st.usagePolls -= 1;
       }
       if (!ended) await syncApprovals(sessionId, st);
+      st.downSince = null;
       if (st.down) {
         st.down = false;
         notice(sessionId, "runner-down", "info", "Runner reachable again.", true);
@@ -436,8 +467,13 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         stopPolling(st);
         notice(sessionId, "run-gone", "warning", "The runner no longer knows this session.");
       } else if (!st.down) {
-        st.down = true;
-        notice(sessionId, "runner-down", "warning", `Runner unreachable, retrying: ${(error as Error).message}`);
+        // A planned runner restart (auto-deploy) cuts the runner off for seconds: keep retrying quietly, and show the
+        // banner only when it is still unreachable after the grace window (hf-settings paseo.runner_restart_grace).
+        st.downSince ??= Date.now();
+        if (Date.now() - st.downSince >= (await restartGraceMs())) {
+          st.down = true;
+          notice(sessionId, "runner-down", "warning", `Runner unreachable, retrying: ${(error as Error).message}`);
+        }
       }
     } finally {
       st.busy = false;
@@ -459,6 +495,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       ticks: 0,
       model: session.model ?? null,
       down: false,
+      downSince: null,
       echo: [],
       prompts: new Set(),
       answered: new Set(),
