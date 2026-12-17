@@ -12,6 +12,7 @@ import {
 import { statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { TranscriptMapper } from "./mapping.js";
+import { usageFromRow } from "./usage.js";
 import {
   DashboardItems,
   type ItemCreator,
@@ -144,6 +145,10 @@ interface Attached {
   prompts: Set<string>;
   /** Ids answered from Paseo: a poll that read the list before the answer must not re-open them. */
   answered: Set<string>;
+  /** JSON of the last `session.usage` published; a poll publishes only a changed value. */
+  usageKey: string;
+  /** Polls left to re-read the runner row after a turn ended (its context numbers are written by a hook that may lag the ResultMessage). */
+  usagePolls: number;
 }
 
 function parseInput(excerpt: string | undefined): Record<string, unknown> {
@@ -324,10 +329,21 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
             metrics: mapped.metrics,
           });
           st.activeTurnId = null;
+          st.usagePolls = 4;
         }
       }
     }
     st.since = Math.max(st.since, maxSeq, ...records.map((r) => r.seq));
+  }
+
+  /** Publish the run's context usage when it changed (Paseo's "Context window" popover reads it). */
+  function publishUsage(sessionId: string, st: Attached, row: SessionRow): void {
+    const usage = usageFromRow(row);
+    if (!usage) return;
+    const key = JSON.stringify(usage);
+    if (key === st.usageKey) return;
+    st.usageKey = key;
+    emit({ type: "session.usage", sessionId, usage });
   }
 
   function closePrompt(sessionId: string, st: Attached, id: string) {
@@ -394,11 +410,16 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     st.busy = true;
     try {
       let ended = false;
-      if (++st.ticks % LIVE_CHECK_EVERY === 0) {
-        const { session } = await st.client.session(st.runnerId);
-        ended = !isLive(session);
+      let row: SessionRow | null = null;
+      if (++st.ticks % LIVE_CHECK_EVERY === 0 || st.usagePolls > 0) {
+        row = (await st.client.session(st.runnerId)).session;
+        if (st.ticks % LIVE_CHECK_EVERY === 0) ended = !isLive(row);
       }
       await pump(sessionId, st);
+      if (row) {
+        publishUsage(sessionId, st, row);
+        if (st.usagePolls > 0) st.usagePolls -= 1;
+      }
       if (!ended) await syncApprovals(sessionId, st);
       if (st.down) {
         st.down = false;
@@ -436,6 +457,8 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       echo: [],
       prompts: new Set(),
       answered: new Set(),
+      usageKey: "",
+      usagePolls: 1,
     };
   }
 

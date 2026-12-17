@@ -543,3 +543,16 @@ test("the catalog lists the Claude models and a model change reaches the runner"
   await h.send({ type: "session.configure", requestId: "cfg-3", sessionId: "paseo-1", changes: { model: "sonnet" } });
   await h.waitFor((e) => e.type === "request.failed" && e.requestId === "cfg-3");
 });
+
+test("the runner row's context numbers reach Paseo as session.usage (local-model context popover)", async () => {
+  const runner = await fakeRunner();
+  seed(runner);
+  const session = runner.add({ session_id: "ctx-1", live: true, model: "qwen3-coder:30b" }) as any;
+  session.context_tokens = 57136;
+  session.context_max_tokens = 100000;
+  session.last_usage = { input_tokens: 57136, cache_read_input_tokens: 0, output_tokens: 246 };
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(openInput("ctx-1", runner));
+  const usage = (await h.waitFor((e) => e.type === "session.usage")) as any;
+  expect(usage.usage).toMatchObject({ contextWindowUsedTokens: 57136, contextWindowMaxTokens: 100000, inputTokens: 57136, outputTokens: 246 });
+});
