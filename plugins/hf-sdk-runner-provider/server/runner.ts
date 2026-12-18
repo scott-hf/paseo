@@ -91,6 +91,7 @@ export class RunnerClient {
       ...(request.model ? { model: request.model } : {}),
       ...(request.toolProfile ? { tool_profile: request.toolProfile } : {}),
       ...(request.launchId ? { launch_id: request.launchId } : {}),
+      ...(request.launcher ? { launcher: request.launcher } : {}),
     });
     const sessionId = String(body.session_id ?? "");
     if (!sessionId) throw new RunnerError(`runner ${this.ref.machine} started no session`, 502);
@@ -164,95 +165,24 @@ export interface StartRequest {
   /** sdk-runner tool profile (hf-settings sdk_runner.tool_profiles); omitted = the runner decides. */
   toolProfile?: string;
   launchId?: string;
+  /** Names the starter; `paseo` with no workId = an ad hoc chat the runner accepts without a work item. */
+  launcher?: string;
 }
 
-// ------------------------------------------------------------------------------------- ad hoc work item
+// ------------------------------------------------------------------------------------- work item naming
 
-/** The fleet dashboard (hub) the work item of a new run is created on; override with `HF_DASHBOARD_URL`. */
+/** The fleet dashboard (hub) read for settings and the roster; override with `HF_DASHBOARD_URL`. */
 export const DEFAULT_DASHBOARD_URL = "http://192.168.12.201:8789"; // machine-ok: hub fallback, like resident_agent digest_toast
-export const ITEM_TITLE_PREFIX = "Ad hoc (Paseo): ";
-/** The tracker project of an item whose folder is no tracker project (framework repos); override `HF_ADHOC_PROJECT`. */
-export const DEFAULT_ADHOC_PROJECT = "AutomationPortal";
-
-export interface AdhocItemRequest {
-  /** The user's first message: the item's brief. */
-  prompt: string;
-  /** The folder the run starts in, on the runner's machine. */
-  cwd: string;
-  machine: string;
-}
-
-/** Creates the tracked work item a new run needs (the runner refuses `POST /sessions` without a work_id). */
-export interface ItemCreator {
-  create(request: AdhocItemRequest): Promise<{ workId: string }>;
-}
-
-function folderName(cwd: string): string {
-  return cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "git";
-}
-
 /**
- * The dashboard's one item-creation route, `POST /api/items/new` (the route the fleet connector's `item_new`
- * uses; hf-spooler fleet_dashboard/routes/design_tasks_docs.py `api_item_new`): no private tracker write. The
- * project is the folder's name resolved by the dashboard (`derive_workspace`), else the fallback project (a folder
- * the tracker's project select does not know, e.g. a framework repo); the folder itself is always the item's
- * workspace (`path_override`), and the first message is the item's summary.
+ * The work item a new run is tracked on: only one the owner NAMED (a `WI-####` as the first word of the first
+ * message). Paseo never creates a work item itself (GS-0.36: no automatic work item; 2026-12-18 the per-run
+ * "Ad hoc (Paseo)" items burned ids and left abandoned rows). A run with no named item is an ad hoc chat
+ * (`launcher: "paseo"`; the runner stamps HF_SESSION_ROLE=paseo and the work-item hooks stand down); the agent
+ * creates a tracked item itself, lazily, when it does tracked work (`item track`).
  */
-export class DashboardItems implements ItemCreator {
-  constructor(
-    private readonly baseUrl: string = DEFAULT_DASHBOARD_URL,
-    private readonly fetchImpl: Fetch = fetch,
-    private readonly timeoutMs = 30_000,
-    private readonly fallbackProject: string = DEFAULT_ADHOC_PROJECT,
-  ) {}
-
-  async create(request: AdhocItemRequest): Promise<{ workId: string }> {
-    const project = folderName(request.cwd);
-    const first = await this.post(request, project);
-    if (first.workId) return { workId: first.workId };
-    // A folder that is no tracker project (a framework repo such as hf-spooler): the tracker's `project` select
-    // refuses it, so the item goes on the fallback project with the folder still its workspace (`path_override`).
-    if (this.fallbackProject && project.toLowerCase() !== this.fallbackProject.toLowerCase()
-        && /not an option|not a known project/i.test(first.message)) {
-      const second = await this.post(request, this.fallbackProject);
-      if (second.workId) return { workId: second.workId };
-      throw new Error(`work item not created: ${second.message}`);
-    }
-    throw new Error(`work item not created: ${first.message}`);
-  }
-
-  private async post(request: AdhocItemRequest, project: string): Promise<{ workId?: string; message: string }> {
-    const firstLine = request.prompt.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "ad hoc run";
-    const title = ITEM_TITLE_PREFIX + (firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine);
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.baseUrl.replace(/\/+$/, "")}/api/items/new`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          title,
-          project,
-          derive_workspace: true,
-          path_override: request.cwd,
-          summary: request.prompt.slice(0, 8000),
-          acceptance_criteria: [firstLine.slice(0, 300)],
-          origin: "owner", // typed by the owner in Paseo
-          created_from: "paseo",
-          created_by_role: "paseo",
-          created_by_machine: request.machine,
-        }),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-    } catch (error) {
-      throw new Error(`dashboard ${this.baseUrl} unreachable: ${(error as Error).message ?? error}`);
-    }
-    const body: any = await res.json().catch(() => ({}));
-    const workId = String(body?.work_id ?? "");
-    if (!res.ok || body?.ok === false || !/^WI-\w+$/.test(workId)) {
-      return { message: String(body?.message ?? `HTTP ${res.status}`) };
-    }
-    return { workId, message: "" };
-  }
+export function namedWorkId(prompt: string): string | undefined {
+  const m = /^\s*(WI-\d{3,6})\b/i.exec(prompt);
+  return m ? m[1]!.toUpperCase() : undefined;
 }
 
 /** "Is this model a local one?": a run on a local model is an ad hoc chat and gets no work item (Scott 2026-12-17). */

@@ -10,16 +10,13 @@ import {
   type ProviderSessionSummary,
 } from "@getpaseo/plugin/server/provider";
 import { statSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir } from "node:os";
 import { TranscriptMapper } from "./mapping.js";
 import { usageFromRow } from "./usage.js";
 import {
   DEFAULT_DASHBOARD_URL,
-  DashboardItems,
-  DashboardLocalModels,
-  type ItemCreator,
-  type LocalModelCheck,
   RunnerClient,
+  namedWorkId,
   RunnerError,
   type Fetch,
   type PendingApproval,
@@ -32,7 +29,7 @@ import {
 //
 // The sdk-runner owns every run. This provider lists live runs of every fleet machine, follows one by polling
 // its transcript, and forwards steer and interrupt. A Paseo "new agent" (Scott, 2026-12-16) starts a run: its
-// first message creates an ad hoc work item on the dashboard (the runner needs a work_id), then POST /sessions
+// first message POSTs /sessions (a work item only when the message names a WI-####, GS-0.36; else an ad hoc chat),
 // on this machine's runner with the picker's model and the agent's cwd, then the run is followed like an
 // imported one. It never resumes a transcript with `claude --resume` and never stops a run (session.close only
 // stops following), so an imported run never gets a second writer.
@@ -82,16 +79,10 @@ export interface ProviderDeps {
   finishedPerMachine?: number;
   /** Whether a directory exists on the daemon host (tests inject; default is a real stat). */
   dirExists?: (path: string) => boolean;
-  /** Creates the work item of a new run (default: the dashboard's `POST /api/items/new`). */
-  items?: ItemCreator;
   /** Tool profiles (default: hf-settings `sdk_runner.tool_profiles`). */
   profiles?: () => Promise<ProfileInfo>;
-  /** Whether a model is local: a local-model run is an ad hoc chat with NO work item (default: the dashboard's `silence.is_local_model`). */
-  localModels?: LocalModelCheck;
   /** The runner a new run starts on (default: the first roster entry, the local runner on a fleet daemon). */
   startRunner?: () => Promise<RunnerRef>;
-  /** This machine's name, recorded on the new item (default `os.hostname()`). */
-  machine?: string;
   /** How long an unreachable runner is retried quietly before the "Runner unreachable" banner (default: hf-settings `paseo.runner_restart_grace`, else 90 s). */
   restartGraceMs?: () => Promise<number> | number;
 }
@@ -267,7 +258,7 @@ export function createHfSdkRunnerProvider(deps: ProviderDeps): ProviderRegistrat
   return {
     id: PROVIDER_ID,
     label: "HF sdk-runner",
-    description: "Follow and steer the fleet's sdk-runner sessions; a new agent starts a run on an ad hoc work item.",
+    description: "Follow and steer the fleet's sdk-runner sessions; a new agent starts a run (ad hoc chat, no work item).",
     async connect(request) {
       if (!request.versions.includes(1)) throw new Error("hf-sdk-runner needs provider protocol 1");
       return createConnection(deps, negotiateProviderCapabilities(request.capabilities, SUPPORTED));
@@ -282,7 +273,6 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
   const restartGraceMs = async () =>
     deps.restartGraceMs ? deps.restartGraceMs() : (graceReader ??= dashboardGrace(process.env.HF_DASHBOARD_URL || DEFAULT_DASHBOARD_URL, deps.fetchImpl))();
   let graceReader: (() => Promise<number>) | undefined;
-  const items = deps.items ?? new DashboardItems(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl, undefined, process.env.HF_ADHOC_PROJECT || undefined);
   const startRunner =
     deps.startRunner ??
     (async () => {
@@ -292,7 +282,6 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     });
   const pollMs = deps.pollMs ?? 1000;
   const dirExists = deps.dirExists ?? realDirExists;
-  const localModels = deps.localModels ?? new DashboardLocalModels(process.env.HF_DASHBOARD_URL || undefined, deps.fetchImpl);
   const models: readonly ProviderModel[] = [KEEP, ...(deps.models ?? DEFAULT_MODELS)];
   const readProfiles = deps.profiles ?? dashboardProfiles(process.env.HF_DASHBOARD_URL || DEFAULT_DASHBOARD_URL, deps.fetchImpl);
   let profileInfo: ProfileInfo = FALLBACK_PROFILES;
@@ -556,14 +545,14 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
       capabilities,
       restoration: "core",
       title: "new sdk run",
-      description: "new sdk run: the first message creates an ad hoc work item and starts the run",
+      description: "new sdk run: the first message starts the run; no work item is created",
       cwd: localCwd(input.config.cwd, dirExists),
     });
     emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
     emit({ type: "session.config", sessionId: input.sessionId, config: configState(model, profile) });
   }
 
-  /** First message of a new agent: ad hoc work item, POST /sessions with the picker's model, then follow the run. */
+  /** First message of a new agent: POST /sessions with the picker's model, then follow the run. */
   async function startRun(sessionId: string, pend: Pending, text: string, clientMessageId: string): Promise<void> {
     const reply = (message: string) =>
       emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "failed", error: { message } } });
@@ -572,12 +561,11 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     try {
       const ref = await startRunner();
       const client = new RunnerClient(ref, deps.fetchImpl);
-      // Scott 2026-12-17: a local-model run creates no work item unless he names one; the runner stamps it an ad hoc chat.
-      const workId = (await localModels.isLocal(pend.model))
-        ? undefined
-        : (await items.create({ prompt: text, cwd: pend.cwd, machine: deps.machine ?? hostname() })).workId;
+      // GS-0.36: Paseo never creates a work item. Only one the owner names in the first message tracks the run;
+      // otherwise it is an ad hoc chat (`launcher: paseo`, accepted by the runner without a work_id).
+      const workId = namedWorkId(text);
       const { sessionId: runnerId } = await client.start({
-        ...(workId ? { workId } : {}),
+        ...(workId ? { workId } : { launcher: "paseo" }),
         prompt: text,
         cwd: pend.cwd,
         ...(pend.model ? { model: pend.model } : {}),
@@ -597,7 +585,7 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
         persistence: { version: 1, data: { runnerSessionId: runnerId, runnerUrl: ref.url, machine: ref.machine, ...(workId ? { workId } : {}) } },
       });
       emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId: "turn-1" } });
-      notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, ${workId ? `tracked on ${workId}` : "no work item (local model chat)"}.`);
+      notice(sessionId, "run-started", "info", `Started sdk run ${runnerId.slice(0, 8)} on ${ref.machine}, ${workId ? `tracked on ${workId}` : "no work item (ad hoc chat)"}.`);
       emit({ type: "session.config", sessionId, config: configState(st.model, pend.profile) });
       st.timer = setInterval(() => void tick(sessionId, st), pollMs);
     } catch (error) {

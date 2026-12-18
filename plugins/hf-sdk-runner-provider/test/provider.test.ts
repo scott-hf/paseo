@@ -10,7 +10,7 @@ import {
 } from "@getpaseo/plugin/server/provider";
 import contribute from "../index.server.js";
 import { KEEP_MODEL, type ProviderDeps, STARTING_GRACE_MS, createHfSdkRunnerProvider, isLive } from "../server/provider.js";
-import { DashboardItems, DashboardLocalModels, ITEM_TITLE_PREFIX, Roster, parseExplicitRunners } from "../server/runner.js";
+import { Roster, namedWorkId, parseExplicitRunners } from "../server/runner.js";
 import { FakeRunner } from "./fake-runner.js";
 
 const runners: FakeRunner[] = [];
@@ -35,15 +35,11 @@ async function harness(
   extra: Partial<ProviderDeps> = {},
 ) {
   const roster = new Roster({ explicit: refs.map((r) => `${r.machine}=${r.url}`).join(",") });
-  // a new run's item goes to the first fake (it also serves the dashboard's POST /api/items/new)
-  const items = refs[0] ? new DashboardItems(refs[0].url) : undefined;
   const provider = createHfSdkRunnerProvider({
     roster,
     pollMs: 15,
     restartGraceMs: () => 0,
     profiles: async () => ({ default: "bare", names: ["bare", "hf-core", "full"] }),
-    machine: "m1",
-    ...(items ? { items, localModels: new DashboardLocalModels(refs[0]!.url) } : {}),
     ...(dirExists ? { dirExists } : {}),
     ...extra,
   });
@@ -239,21 +235,14 @@ const firstMessage = (t: string, id = "m-1"): ProviderInput => ({
   prompt: { clientMessageId: id, delivery: "auto", input: { type: "message", content: [text(t)] } },
 });
 
-test("new agent on a local model: no work item is created and the run starts with no work_id", async () => {
-  const runner = await fakeRunner();
-  const h = await harness([{ machine: "m1", url: runner.url }]);
-  await h.send(newAgent("qwen3-coder:30b"));
-  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
-  await h.send(firstMessage("hello"));
-  const result = (await h.waitFor((e) => e.type === "session.prompt_result" && e.sessionId === "paseo-2")) as any;
-  expect(result.result.type).toBe("turn");
-  expect(runner.calls("POST", "/api/items/new")).toHaveLength(0);
-  const [start] = runner.calls("POST", "/sessions");
-  expect(start!.body).not.toHaveProperty("work_id");
-  expect(start!.body).toMatchObject({ prompt: "hello", model: "qwen3-coder:30b" });
+test("namedWorkId: only a first message that opens with a WI id names a work item", () => {
+  expect(namedWorkId("wi-1234 fix the test")).toBe("WI-1234");
+  expect(namedWorkId("  WI-99999: go")).toBe("WI-99999");
+  expect(namedWorkId("fix the flaky test (see WI-1234)")).toBeUndefined();
+  expect(namedWorkId("WI-12 too short")).toBeUndefined();
 });
 
-test("new agent: the first message creates an ad hoc item, starts a run with the picker's model, and follows it", async () => {
+test("new agent: no work item is created (GS-0.36); the run starts as a paseo ad hoc chat with the picker's model and is followed", async () => {
   const runner = await fakeRunner();
   const h = await harness([{ machine: "m1", url: runner.url }]);
   await h.send(newAgent("claude-sonnet-5-5"));
@@ -262,26 +251,18 @@ test("new agent: the first message creates an ad hoc item, starts a run with the
   await h.send(firstMessage("fix the flaky test\nmore detail"));
   const result = (await h.waitFor((e) => e.type === "session.prompt_result" && e.sessionId === "paseo-2")) as any;
   expect(result.result.type).toBe("turn");
-  const [item] = runner.calls("POST", "/api/items/new");
-  expect(item!.body).toMatchObject({
-    title: `${ITEM_TITLE_PREFIX}fix the flaky test`,
-    project: "hf-spooler",
-    derive_workspace: true,
-    path_override: "E:/git/hf-spooler",
-    summary: "fix the flaky test\nmore detail",
-    created_from: "paseo",
-    created_by_machine: "m1",
-  });
+  expect(runner.calls("POST", "/api/items/new")).toHaveLength(0);
   const [start] = runner.calls("POST", "/sessions");
-  expect(start!.body).toEqual({
-    work_id: "WI-9001",
+  expect(start!.body).not.toHaveProperty("work_id");
+  expect(start!.body).toMatchObject({
+    launcher: "paseo",
     prompt: "fix the flaky test\nmore detail",
-    cwd: "E:/git/hf-spooler",
     model: "claude-sonnet-5-5",
     launch_id: "paseo-paseo-2",
   });
   const saved = (await h.waitFor((e) => e.type === "session.persistence")) as any;
-  expect(saved.persistence.data).toMatchObject({ runnerSessionId: "run-1", runnerUrl: runner.url, machine: "m1", workId: "WI-9001" });
+  expect(saved.persistence.data).toMatchObject({ runnerSessionId: "run-1", runnerUrl: runner.url, machine: "m1" });
+  expect(saved.persistence.data).not.toHaveProperty("workId");
   // the run is followed: its reply reaches Paseo, the echoed first message does not
   runner.append("run-1", "AssistantMessage", { content: [{ text: "looking" }] });
   await h.waitFor((e) => e.type === "timeline.item" && e.sessionId === "paseo-2" && (e.item as any).text === "looking");
@@ -291,6 +272,20 @@ test("new agent: the first message creates an ad hoc item, starts a run with the
   await h.waitFor((e) => e.type === "session.prompt_result" && e.clientMessageId === "m-2");
   expect(runner.calls("POST", "/run-1/steer")[0]!.body).toEqual({ text: "also check CI" });
   expect(runner.calls("POST", "/sessions")).toHaveLength(1);
+});
+
+test("new agent: a first message that names a work item starts the run on it, still creating none", async () => {
+  const runner = await fakeRunner();
+  const h = await harness([{ machine: "m1", url: runner.url }]);
+  await h.send(newAgent("claude-sonnet-5-5"));
+  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
+  await h.send(firstMessage("WI-1234 continue the fix"));
+  const saved = (await h.waitFor((e) => e.type === "session.persistence")) as any;
+  expect(runner.calls("POST", "/api/items/new")).toHaveLength(0);
+  const [start] = runner.calls("POST", "/sessions");
+  expect(start!.body).toMatchObject({ work_id: "WI-1234" });
+  expect(start!.body).not.toHaveProperty("launcher");
+  expect(saved.persistence.data).toMatchObject({ workId: "WI-1234" });
 });
 
 test("new agent: the default picker entry starts the run on the runner's default model (no model sent)", async () => {
@@ -314,37 +309,6 @@ test("new agent: a model picked before the first message is the one the run star
   await h.send(firstMessage("hello"));
   await h.waitFor((e) => e.type === "session.persistence");
   expect(runner.calls("POST", "/sessions")[0]!.body.model).toBe("claude-opus-5-5");
-});
-
-test("new agent: an item the dashboard refuses starts no run and the message can be sent again", async () => {
-  const runner = await fakeRunner();
-  runner.itemDown = true;
-  const h = await harness([{ machine: "m1", url: runner.url }]);
-  await h.send(newAgent("claude-sonnet-5-5"));
-  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
-  await h.send(firstMessage("hello"));
-  const failed = (await h.waitFor((e) => e.type === "session.prompt_result")) as any;
-  expect(failed.result.type).toBe("failed");
-  expect(failed.result.error.message).toContain("project unresolved");
-  expect(runner.calls("POST", "/sessions")).toHaveLength(0);
-  runner.itemDown = false;
-  await h.send(firstMessage("hello", "m-2"));
-  await h.waitFor((e) => e.type === "session.persistence");
-  expect(runner.calls("POST", "/sessions")).toHaveLength(1);
-});
-
-test("new agent: a folder that is no tracker project gets its item on the fallback project, the folder still its workspace", async () => {
-  const runner = await fakeRunner();
-  runner.knownProjects = ["AutomationPortal", "PrjWatchBuilder"];
-  const h = await harness([{ machine: "m1", url: runner.url }]);
-  await h.send(newAgent("claude-sonnet-5-5"));
-  await h.waitFor((e) => e.type === "session.ready" && e.sessionId === "paseo-2");
-  await h.send(firstMessage("hello"));
-  await h.waitFor((e) => e.type === "session.persistence");
-  const items = runner.calls("POST", "/api/items/new");
-  expect(items.map((c) => c.body.project)).toEqual(["hf-spooler", "AutomationPortal"]);
-  expect(items[1]!.body.path_override).toBe("E:/git/hf-spooler");
-  expect(runner.calls("POST", "/sessions")[0]!.body).toMatchObject({ work_id: "WI-9002", cwd: "E:/git/hf-spooler" });
 });
 
 test("attach: an imported run is never started or stopped from Paseo", async () => {

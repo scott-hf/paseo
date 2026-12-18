@@ -33,10 +33,6 @@ export class FakeRunner {
   readonly approvals: Array<{ request_id: string; session_id: string; tool: string; input_excerpt: string; created: number; deny_at: number }> = [];
   readonly decisions: Array<{ request_id: string; decision: string; message?: string }> = [];
   decideDown = false;
-  /** `POST /api/items/new` refuses (dashboard could not create the item). */
-  itemDown = false;
-  /** When set, the tracker's `project` select: any other project is refused, as NocoBase refuses it. */
-  knownProjects: string[] | null = null;
   readonly launches = new Map<string, string>();
   url = "";
   private server: Server | null = null;
@@ -97,12 +93,8 @@ export class FakeRunner {
     const parts = url.pathname.split("/").filter(Boolean);
     const forced = this.forced.get(parts[2] ?? "");
     if (forced) return send(forced.status, { ok: false, message: forced.message });
-    // The dashboard's item route (fleet_dashboard api_item_new), served by the same fake for a new run's item.
+    // The dashboard's item route (fleet_dashboard api_item_new): recorded so a test can prove Paseo never calls it (GS-0.36).
     if (method === "POST" && url.pathname === "/api/items/new") {
-      if (this.itemDown) return send(400, { ok: false, message: "project unresolved" });
-      if (this.knownProjects && !this.knownProjects.includes(String(body.project))) {
-        return send(400, { ok: false, message: `refused select value: project='${body.project}' is not an option of hf_work_items.project` });
-      }
       return send(200, { ok: true, work_id: `WI-9${String(this.calls("POST", "/api/items/new").length).padStart(3, "0")}` });
     }
     // The dashboard's one local-model decision (silence.is_local_model); the fake treats `qwen*` as local.
@@ -112,7 +104,8 @@ export class FakeRunner {
     }
     // POST /sessions (sdk_runner/server.py _start): work_id (a local model needs none) and prompt required; a known launch_id is idempotent.
     if (method === "POST" && url.pathname === "/sessions") {
-      if (!body.work_id && !String(body.model ?? "").startsWith("qwen")) return send(400, { ok: false, message: "work_id is required" });
+      // sdk_runner/server.py _start: no work_id only for a local model or an NO_ITEM_LAUNCHERS launcher (paseo)
+      if (!body.work_id && body.launcher !== "paseo" && !String(body.model ?? "").startsWith("qwen")) return send(400, { ok: false, message: "work_id is required" });
       if (!String(body.prompt ?? "").trim()) return send(400, { ok: false, message: "prompt is required" });
       const known = body.launch_id ? this.launches.get(body.launch_id) : undefined;
       if (known) return send(200, { ok: true, session_id: known, duplicate: true });
