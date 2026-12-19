@@ -16,6 +16,7 @@ import {
   createHfSdkRunnerProvider,
   isLive,
 } from "../server/provider.js";
+import { TranscriptMapper } from "../server/mapping.js";
 import { Roster, namedWorkId, parseExplicitRunners } from "../server/runner.js";
 import { FakeRunner } from "./fake-runner.js";
 
@@ -815,6 +816,19 @@ test("the runner row's context numbers reach Paseo as session.usage (local-model
     inputTokens: 57136,
     outputTokens: 246,
   });
+});
+
+test("transcript mapping hides the CLI interrupt placeholder but keeps real user text", () => {
+  const mapper = new TranscriptMapper();
+  const texts = (raw: Record<string, unknown>) =>
+    mapper
+      .map({ seq: 1, py_type: "UserMessage", raw, ts: "2026-12-16T00:00:00Z" } as any)
+      .map((m: any) => m.item?.text);
+  expect(texts({ content: [{ text: "[Request interrupted by user]" }] })).toEqual([]);
+  expect(texts({ content: "[Request interrupted by user for tool use]" })).toEqual([]);
+  expect(texts({ content: [{ text: "please [Request interrupted by user] explain" }] })).toEqual([
+    "please [Request interrupted by user] explain",
+  ]);
 });
 
 test("new agent: the chosen mode is the sdk-runner tool profile, sent as tool_profile; the catalog lists the settings profiles", async () => {

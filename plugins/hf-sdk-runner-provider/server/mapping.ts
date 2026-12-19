@@ -63,6 +63,13 @@ function callDetail(name: string, input: any, output?: string): ProviderToolCall
   }
 }
 
+const INTERRUPT_PLACEHOLDER = /^\[Request interrupted by user(?:[^\]]*)\]$/;
+
+/** The text Claude Code records in place of a turn an interrupt stopped (upstream: isClaudeInterruptPlaceholderText). */
+export function isInterruptPlaceholderText(value: unknown): boolean {
+  return typeof value === "string" && INTERRUPT_PLACEHOLDER.test(value.trim());
+}
+
 export class TranscriptMapper {
   private readonly calls = new Map<string, { name: string; input: unknown }>();
 
@@ -76,7 +83,7 @@ export class TranscriptMapper {
     if (rec.py_type === "UserMessage") {
       const content = raw.content;
       if (typeof content === "string") {
-        if (content.trim()) item({ type: "user_message", id: `s${rec.seq}-0`, text: prefix + content });
+        if (content.trim() && !isInterruptPlaceholderText(content)) item({ type: "user_message", id: `s${rec.seq}-0`, text: prefix + content });
         return out;
       }
       (Array.isArray(content) ? content : []).forEach((block: any, index: number) => {
@@ -92,7 +99,7 @@ export class TranscriptMapper {
               ? { type: "tool_call", id, callId: String(block.tool_use_id), name, detail, status: "failed", error: text }
               : { type: "tool_call", id, callId: String(block.tool_use_id), name, detail, status: "completed", error: null },
           );
-        } else if (typeof block.text === "string" && block.text.trim()) {
+        } else if (typeof block.text === "string" && block.text.trim() && !isInterruptPlaceholderText(block.text)) {
           item({ type: "user_message", id: `s${rec.seq}-${index}`, text: prefix + block.text });
         }
       });
