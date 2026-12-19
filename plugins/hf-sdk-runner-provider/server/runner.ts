@@ -92,6 +92,7 @@ export class RunnerClient {
       ...(request.toolProfile ? { tool_profile: request.toolProfile } : {}),
       ...(request.launchId ? { launch_id: request.launchId } : {}),
       ...(request.launcher ? { launcher: request.launcher } : {}),
+      ...(request.images?.length ? { images: request.images } : {}),
     });
     const sessionId = String(body.session_id ?? "");
     if (!sessionId) throw new RunnerError(`runner ${this.ref.machine} started no session`, 502);
@@ -117,8 +118,21 @@ export class RunnerClient {
     };
   }
 
-  async steer(id: string, text: string): Promise<{ injected: boolean }> {
-    const body = await this.call("POST", `/sessions/${encodeURIComponent(id)}/steer`, { text });
+  /**
+   * `mode` defaults to `queue`: the text waits for the end of the running turn. A message typed in Paseo must never
+   * be injected into a turn mid-tool-call (the CLI then aborts the call: "[Request interrupted by user for tool use]").
+   */
+  async steer(
+    id: string,
+    text: string,
+    images: RunnerImage[] = [],
+    mode: "queue" | "interrupt" | "inject" = "queue",
+  ): Promise<{ injected: boolean }> {
+    const body = await this.call("POST", `/sessions/${encodeURIComponent(id)}/steer`, {
+      text,
+      mode,
+      ...(images.length ? { images } : {}),
+    });
     return { injected: Boolean(body.injected) };
   }
 
@@ -135,7 +149,9 @@ export class RunnerClient {
   async approvals(): Promise<PendingApproval[]> {
     const body = await this.call("GET", "/approvals");
     return Array.isArray(body.pending)
-      ? body.pending.filter((p: any) => p && typeof p.request_id === "string" && typeof p.session_id === "string")
+      ? body.pending.filter(
+          (p: any) => p && typeof p.request_id === "string" && typeof p.session_id === "string",
+        )
       : [];
   }
 
@@ -143,7 +159,11 @@ export class RunnerClient {
    * Answer one pending request. `already` is the runner's 404 (answered, timed out or unknown) or 409: another
    * decider (the dashboard's ApprovalRelay) won the race, which is a normal outcome and never an error.
    */
-  async decide(requestId: string, decision: "allow" | "deny", message?: string): Promise<"decided" | "already"> {
+  async decide(
+    requestId: string,
+    decision: "allow" | "deny",
+    message?: string,
+  ): Promise<"decided" | "already"> {
     try {
       await this.call("POST", `/approvals/${encodeURIComponent(requestId)}`, {
         decision,
@@ -151,7 +171,8 @@ export class RunnerClient {
       });
       return "decided";
     } catch (error) {
-      if (error instanceof RunnerError && (error.status === 404 || error.status === 409)) return "already";
+      if (error instanceof RunnerError && (error.status === 404 || error.status === 409))
+        return "already";
       throw error;
     }
   }
@@ -167,6 +188,14 @@ export interface StartRequest {
   launchId?: string;
   /** Names the starter; `paseo` with no workId = an ad hoc chat the runner accepts without a work item. */
   launcher?: string;
+  /** Prompt images, delivered by the runner to the model as image content blocks. */
+  images?: RunnerImage[];
+}
+
+/** A base64 image on a start or steer body: the runner's `images` field (both runners). */
+export interface RunnerImage {
+  media_type: string;
+  data: string;
 }
 
 // ------------------------------------------------------------------------------------- work item naming
@@ -230,7 +259,10 @@ export interface PendingApproval {
 // ---------------------------------------------------------------------------------------------- roster
 
 export const DEFAULT_RUNNER_PORT = 8796;
-const LOCAL_FALLBACK: RunnerRef = { machine: "local", url: `http://127.0.0.1:${DEFAULT_RUNNER_PORT}` };
+const LOCAL_FALLBACK: RunnerRef = {
+  machine: "local",
+  url: `http://127.0.0.1:${DEFAULT_RUNNER_PORT}`,
+};
 
 export interface RosterOptions {
   /** `name=url,name=url` (or bare urls): an explicit runner list that skips the dashboard. */
