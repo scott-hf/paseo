@@ -792,14 +792,19 @@ function createConnection(deps: ProviderDeps, capabilities: readonly string[]): 
     if (!st.live) return reply("the run has ended: this session is read-only");
     try {
       // Always mode=queue: it runs as the next turn, never injected into (or interrupting) the running turn.
-      const { injected } = await st.client.steer(st.runnerId, text, images);
+      await st.client.steer(st.runnerId, text, images);
       st.echo.push(text);
-      if (injected && st.activeTurnId) {
+      // A turn in flight (running, or accepted and still starting) owns this message: answer "steer" for that turn.
+      // Any other answer makes Paseo core read the steer as refused, interrupt the turn and send the prompt again
+      // ("[Request interrupted by user]", then error_during_execution; the message ran twice). The queued text runs
+      // as the runner's next turn, which the pump numbers when its events arrive.
+      const inFlight = st.activeTurnId ?? st.pendingTurnId;
+      if (inFlight) {
         emit({
           type: "session.prompt_result",
           sessionId: input.sessionId,
           clientMessageId,
-          result: { type: "steer", turnId: st.activeTurnId },
+          result: { type: "steer", turnId: inFlight },
         });
       } else {
         st.pendingTurnId = `turn-${st.turnCounter + 1}`;

@@ -370,7 +370,12 @@ test("new agent: no work item is created (GS-0.36); the run starts as a paseo ad
   );
   // a second message steers the started run
   await h.send(firstMessage("also check CI", "m-2"));
-  await h.waitFor((e) => e.type === "session.prompt_result" && e.clientMessageId === "m-2");
+  const steered = (await h.waitFor(
+    (e) => e.type === "session.prompt_result" && e.clientMessageId === "m-2",
+  )) as any;
+  // queued on the runner, but answered as a steer of the turn in flight: any other answer makes Paseo core interrupt
+  // that turn and resend ("[Request interrupted by user]" + error_during_execution, 2026-12-18)
+  expect(steered.result).toEqual({ type: "steer", turnId: "turn-1" });
   expect(runner.calls("POST", "/run-1/steer")[0]!.body).toEqual({
     text: "also check CI",
     mode: "queue",
